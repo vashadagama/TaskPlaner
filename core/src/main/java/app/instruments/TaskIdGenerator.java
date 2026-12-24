@@ -4,13 +4,13 @@ import java.security.SecureRandom;
 import java.time.Instant;
 
 public final class TaskIdGenerator {
-    // Точка отсчета: 2026-01-01T00:00:00Z
+    // Точка отсчета
     private static final long EPOCH = 1767225600000L;
 
-    // 10 бит под случайный ID сессии/устройства (0..1023)
+    // 10 бит случайный id
     private static final long NODE_ID = new SecureRandom().nextInt(1024);
 
-    // 12 бит под счетчик внутри одной миллисекунды (0..4095)
+    // 12 бит внутри 1мс
     private static final long MAX_SEQUENCE = 4095L;
 
     private static long lastTimestamp = -1L;
@@ -21,7 +21,6 @@ public final class TaskIdGenerator {
     public static synchronized long nextId() {
         long now = Instant.now().toEpochMilli() - EPOCH;
 
-        // Защита от перевода системных часов назад
         if (now < lastTimestamp) {
             now = lastTimestamp;
         }

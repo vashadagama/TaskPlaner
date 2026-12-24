@@ -1,134 +1,143 @@
 package app.repository;
 
+import app.db.JdbcTransaction;
+import app.exception.DataAccessException;
 import app.model.Task;
+import app.model.TaskStatus;
 import app.model.TaskTag;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
-import java.sql.*;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
 public class JdbcTaskRepository implements TaskRepository {
+
+    private static final Logger log = LoggerFactory.getLogger(JdbcTaskRepository.class);
+
+    private static final String COLUMNS =
+            "id, name, description, status, priority, target_time, tag_name, tag_color, updated_at";
+
     private final DataSource dataSource;
 
     public JdbcTaskRepository(DataSource dataSource) {
         this.dataSource = dataSource;
-        initSchema();
-    }
-
-    private void initSchema() {
-        String sql = """
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                description TEXT,
-                tag_name TEXT NOT NULL,
-                tag_color TEXT NOT NULL,
-                target_time TEXT,
-                done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1))
-            )
-            """;
-        try (Connection conn = dataSource.getConnection();
-             Statement stmt = conn.createStatement()) {
-            stmt.execute(sql);
-        } catch (SQLException e) {
-            throw new RuntimeException("Ошибка инициализации таблицы SQLite", e);
-        }
     }
 
     @Override
     public void save(Task task) {
         String sql = """
-            INSERT INTO tasks (id, name, description, tag_name, tag_color, done, target_time)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                description = excluded.description,
-                tag_name = excluded.tag_name,
-                tag_color = excluded.tag_color,
-                done = excluded.done,
-                target_time = excluded.target_time
-            """;
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
+                INSERT INTO tasks (id, name, description, status, priority, target_time,
+                                   tag_name, tag_color, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    description = excluded.description,
+                    status = excluded.status,
+                    priority = excluded.priority,
+                    target_time = excluded.target_time,
+                    tag_name = excluded.tag_name,
+                    tag_color = excluded.tag_color,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at
+                """;
+        try (JdbcTransaction.Handle handle = JdbcTransaction.openConnection(dataSource);
+             PreparedStatement ps = handle.connection.prepareStatement(sql)) {
             TaskTag tag = task.getTag();
+            LocalDateTime createdAt = task.getCreatedAt();
+            LocalDateTime updatedAt = task.getUpdatedAt();
+
             ps.setLong(1, task.getId());
             ps.setString(2, task.getName());
             ps.setString(3, task.getDescription());
-            ps.setString(4, tag.getName());
-            ps.setString(5, tag.getColorHex());
-            ps.setInt(6, Boolean.TRUE.equals(task.getDone()) ? 1 : 0);
-            ps.setString(7, task.getTargetTime() != null ? task.getTargetTime().toString() : null);
+            ps.setString(4, task.getStatus().name());
+            ps.setInt(5, task.getPriority());
+            ps.setString(6, task.getTargetTime() != null ? task.getTargetTime().toString() : null);
+            ps.setString(7, tag != null ? tag.getName() : null);
+            ps.setString(8, tag != null ? tag.getColorHex() : null);
+            ps.setString(9, createdAt != null ? createdAt.toString() : LocalDateTime.now().toString());
+            ps.setString(10, updatedAt != null ? updatedAt.toString() : LocalDateTime.now().toString());
             ps.executeUpdate();
         } catch (SQLException e) {
-            throw new RuntimeException("Failed to save task " + task.getId(), e);
+            log.error("Не удалось сохранить задачу {}", task.getId(), e);
+            throw new DataAccessException("Не удалось сохранить задачу " + task.getId(), e);
         }
     }
 
     @Override
     public Optional<Task> findById(Long id) {
-        String sql = """
-            SELECT id, name, description, tag_name, tag_color, done, target_time
-            FROM tasks
-            WHERE id = ?
-            """;
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
+        String sql = "SELECT " + COLUMNS + " FROM tasks WHERE id = ?";
+        try (JdbcTransaction.Handle handle = JdbcTransaction.openConnection(dataSource);
+             PreparedStatement ps = handle.connection.prepareStatement(sql)) {
             ps.setLong(1, id);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) return Optional.empty();
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
                 return Optional.of(mapRow(rs));
             }
         } catch (SQLException e) {
-            throw new RuntimeException("Failed to load task " + id, e);
+            log.error("Не удалось получить задачу {}", id, e);
+            throw new DataAccessException("Не удалось получить задачу " + id, e);
         }
     }
 
     @Override
     public List<Task> findAll() {
-        String sql = """
-            SELECT id, name, description, tag_name, tag_color, done, target_time
-            FROM tasks
-            """;
+        String sql = "SELECT " + COLUMNS + " FROM tasks ORDER BY id";
         List<Task> result = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
-             Statement st = conn.createStatement();
-             ResultSet rs = st.executeQuery(sql)) {
+        try (JdbcTransaction.Handle handle = JdbcTransaction.openConnection(dataSource);
+             Statement statement = handle.connection.createStatement();
+             ResultSet rs = statement.executeQuery(sql)) {
             while (rs.next()) {
                 result.add(mapRow(rs));
             }
             return result;
         } catch (SQLException e) {
-            throw new RuntimeException("Failed to list tasks", e);
+            log.error("Не удалось получить список задач", e);
+            throw new DataAccessException("Не удалось получить список задач", e);
         }
     }
 
     @Override
     public void deleteById(Long id) {
         String sql = "DELETE FROM tasks WHERE id = ?";
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (JdbcTransaction.Handle handle = JdbcTransaction.openConnection(dataSource);
+             PreparedStatement ps = handle.connection.prepareStatement(sql)) {
             ps.setLong(1, id);
             ps.executeUpdate();
         } catch (SQLException e) {
-            throw new RuntimeException("Failed to delete task by id " + id, e);
+            log.error("Не удалось удалить задачу {}", id, e);
+            throw new DataAccessException("Не удалось удалить задачу " + id, e);
         }
     }
 
     private Task mapRow(ResultSet rs) throws SQLException {
         String rawTargetTime = rs.getString("target_time");
         LocalDateTime targetTime = rawTargetTime != null ? LocalDateTime.parse(rawTargetTime) : null;
-        TaskTag tag = new TaskTag(rs.getString("tag_name"), rs.getString("tag_color"));
+
+        String tagName = rs.getString("tag_name");
+        String tagColor = rs.getString("tag_color");
+        TaskTag tag = (tagName == null && tagColor == null) ? null : new TaskTag(tagName, tagColor);
+
+        LocalDateTime updatedAt = LocalDateTime.parse(rs.getString("updated_at"));
 
         return new Task(
                 rs.getLong("id"),
                 rs.getString("name"),
                 rs.getString("description"),
                 tag,
-                rs.getInt("done") != 0,
-                targetTime
+                TaskStatus.valueOf(rs.getString("status")),
+                rs.getInt("priority"),
+                targetTime,
+                updatedAt
         );
     }
 }

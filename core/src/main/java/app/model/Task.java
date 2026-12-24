@@ -2,6 +2,8 @@ package app.model;
 
 import app.instruments.TaskIdGenerator;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.Objects;
 
 public class Task {
 
@@ -9,43 +11,149 @@ public class Task {
     private String name;
     private String description;
     private TaskTag tag;
-    private Boolean done;
+    private TaskStatus status;
+    private int priority;
     private LocalDateTime targetTime;
+    private LocalDateTime updatedAt;
 
-    public Task(String name, String description, TaskTag tag, LocalDateTime targetTime) {
-        this(
-                TaskIdGenerator.nextId(),
-                name,
-                description,
-                tag,
-                Boolean.FALSE,
-                targetTime
-        );
+    public Task(String name, String description, TaskTag tag, int priority, LocalDateTime targetTime) {
+        this(TaskIdGenerator.nextId(), name, description, tag, TaskStatus.TODO, priority, targetTime, LocalDateTime.now());
     }
 
-    public Task(Long id, String name, String description, TaskTag tag, Boolean done, LocalDateTime targetTime) {
+    public Task(
+            Long id,
+            String name,
+            String description,
+            TaskTag tag,
+            TaskStatus status,
+            int priority,
+            LocalDateTime targetTime,
+            LocalDateTime updatedAt
+    ) {
         this.id = id;
         this.name = name;
-        this.description = description == null ? " " : description;
+        this.description = description;
         this.tag = tag;
-        this.done = done != null ? done : Boolean.FALSE;
+        this.status = status != null ? status : TaskStatus.TODO;
+        this.priority = priority;
         this.targetTime = targetTime;
+        this.updatedAt = updatedAt != null ? updatedAt : LocalDateTime.now();
     }
 
-    public Long getId() { return id; }
 
-    public String getName() { return name; }
-    public void setName(String name) { this.name = name; }
+    public Long getId() {
+        return id;
+    }
 
-    public String getDescription() { return description; }
-    public void setDescription(String description) { this.description = description; }
+    public LocalDateTime getCreatedAt() {
+        if (id == null) {
+            return null;
+        }
+        return LocalDateTime.ofInstant(TaskIdGenerator.extractCreatedAt(id), ZoneId.systemDefault());
+    }
 
-    public TaskTag getTag() { return tag; }
-    public void setTag(TaskTag tag) { this.tag = tag; }
+    public String getName() {
+        return name;
+    }
 
-    public Boolean getDone() { return done; }
-    public void setDone(Boolean done) { this.done = done; }
+    public void setName(String name) {
+        this.name = name;
+        touch();
+    }
 
-    public LocalDateTime getTargetTime() { return targetTime; }
-    public void setTargetTime(LocalDateTime targetTime) { this.targetTime = targetTime; }
+    public String getDescription() {
+        return description;
+    }
+
+    public void setDescription(String description) {
+        this.description = description;
+        touch();
+    }
+
+    public TaskTag getTag() {
+        return tag;
+    }
+
+    public void setTag(TaskTag tag) {
+        this.tag = tag;
+        touch();
+    }
+
+    public TaskStatus getStatus() {
+        return status;
+    }
+
+    public void setStatus(TaskStatus status) {
+        this.status = status;
+        touch();
+    }
+
+    public int getPriority() {
+        return priority;
+    }
+
+    public void setPriority(int priority) {
+        this.priority = priority;
+        touch();
+    }
+
+    public LocalDateTime getTargetTime() {
+        return targetTime;
+    }
+
+    public void setTargetTime(LocalDateTime targetTime) {
+        this.targetTime = targetTime;
+        touch();
+    }
+
+    public LocalDateTime getUpdatedAt() {
+        return updatedAt;
+    }
+
+    public void setUpdatedAt(LocalDateTime updatedAt) {
+        this.updatedAt = updatedAt;
+    }
+
+    public boolean isDone() {
+        return status == TaskStatus.DONE;
+    }
+
+    private void touch() {
+        this.updatedAt = LocalDateTime.now();
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        Task task = (Task) o;
+        return priority == task.priority
+                && Objects.equals(id, task.id)
+                && Objects.equals(name, task.name)
+                && Objects.equals(description, task.description)
+                && Objects.equals(tag, task.tag)
+                && status == task.status
+                && Objects.equals(targetTime, task.targetTime)
+                && Objects.equals(updatedAt, task.updatedAt);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(id, name, description, tag, status, priority, targetTime, updatedAt);
+    }
+
+    @Override
+    public String toString() {
+        return "Task{" +
+                "id=" + id +
+                ", name='" + name + '\'' +
+                ", description='" + description + '\'' +
+                ", tag=" + tag +
+                ", status=" + status +
+                ", priority=" + priority +
+                ", targetTime=" + targetTime +
+                ", createdAt=" + getCreatedAt() +
+                ", updatedAt=" + updatedAt +
+                '}';
+    }
 }
