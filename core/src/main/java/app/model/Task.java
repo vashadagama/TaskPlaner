@@ -15,9 +15,23 @@ public class Task {
     private int priority;
     private LocalDateTime targetTime;
     private LocalDateTime updatedAt;
+    private Long parentId;
+    private Long treeId;
 
     public Task(String name, String description, TaskTag tag, int priority, LocalDateTime targetTime) {
-        this(TaskIdGenerator.nextId(), name, description, tag, TaskStatus.TODO, priority, targetTime, LocalDateTime.now());
+        this(name, description, tag, priority, targetTime, null);
+    }
+
+    public Task(
+            String name,
+            String description,
+            TaskTag tag,
+            int priority,
+            LocalDateTime targetTime,
+            Long parentId
+    ) {
+        this(TaskIdGenerator.nextId(), name, description, tag, TaskStatus.TODO,
+                priority, targetTime, LocalDateTime.now(), parentId, null);
     }
 
     public Task(
@@ -30,6 +44,35 @@ public class Task {
             LocalDateTime targetTime,
             LocalDateTime updatedAt
     ) {
+        this(id, name, description, tag, status, priority, targetTime, updatedAt, null, null);
+    }
+
+    public Task(
+            Long id,
+            String name,
+            String description,
+            TaskTag tag,
+            TaskStatus status,
+            int priority,
+            LocalDateTime targetTime,
+            LocalDateTime updatedAt,
+            Long parentId
+    ) {
+        this(id, name, description, tag, status, priority, targetTime, updatedAt, parentId, null);
+    }
+
+    public Task(
+            Long id,
+            String name,
+            String description,
+            TaskTag tag,
+            TaskStatus status,
+            int priority,
+            LocalDateTime targetTime,
+            LocalDateTime updatedAt,
+            Long parentId,
+            Long treeId
+    ) {
         this.id = id;
         this.name = name;
         this.description = description;
@@ -38,6 +81,8 @@ public class Task {
         this.priority = priority;
         this.targetTime = targetTime;
         this.updatedAt = updatedAt != null ? updatedAt : LocalDateTime.now();
+        this.parentId = parentId;
+        this.treeId = treeId;
     }
 
 
@@ -114,6 +159,28 @@ public class Task {
         this.updatedAt = updatedAt;
     }
 
+    public Long getParentId() {
+        return parentId;
+    }
+
+    public void setParentId(Long parentId) {
+        this.parentId = parentId;
+        touch();
+    }
+
+    public Long getTreeId() {
+        return treeId;
+    }
+
+    public void setTreeId(Long treeId) {
+        this.treeId = treeId;
+        touch();
+    }
+
+    public boolean isSubtask() {
+        return parentId != null;
+    }
+
     public boolean isDone() {
         return status == TaskStatus.DONE;
     }
@@ -134,12 +201,14 @@ public class Task {
                 && Objects.equals(tag, task.tag)
                 && status == task.status
                 && Objects.equals(targetTime, task.targetTime)
-                && Objects.equals(updatedAt, task.updatedAt);
+                && Objects.equals(updatedAt, task.updatedAt)
+                && Objects.equals(parentId, task.parentId)
+                && Objects.equals(treeId, task.treeId);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(id, name, description, tag, status, priority, targetTime, updatedAt);
+        return Objects.hash(id, name, description, tag, status, priority, targetTime, updatedAt, parentId, treeId);
     }
 
     @Override
@@ -154,6 +223,8 @@ public class Task {
                 ", targetTime=" + targetTime +
                 ", createdAt=" + getCreatedAt() +
                 ", updatedAt=" + updatedAt +
+                ", parentId=" + parentId +
+                ", treeId=" + treeId +
                 '}';
     }
 }
