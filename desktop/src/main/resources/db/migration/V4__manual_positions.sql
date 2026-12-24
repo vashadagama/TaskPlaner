@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS task_manual_positions (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    x REAL NOT NULL,
+    y REAL NOT NULL
+);
