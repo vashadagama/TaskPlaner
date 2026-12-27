@@ -23,7 +23,7 @@ public class JdbcTaskRepository implements TaskRepository {
     private static final Logger log = LoggerFactory.getLogger(JdbcTaskRepository.class);
 
     private static final String COLUMNS =
-            "id, name, description, status, priority, target_time, tag_name, tag_color, updated_at";
+            "id, name, description, status, priority, target_time, tag_name, tag_color, updated_at, parent_id, tree_id";
 
     private final DataSource dataSource;
 
@@ -35,8 +35,8 @@ public class JdbcTaskRepository implements TaskRepository {
     public void save(Task task) {
         String sql = """
                 INSERT INTO tasks (id, name, description, status, priority, target_time,
-                                   tag_name, tag_color, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   tag_name, tag_color, created_at, updated_at, parent_id, tree_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     description = excluded.description,
@@ -46,7 +46,9 @@ public class JdbcTaskRepository implements TaskRepository {
                     tag_name = excluded.tag_name,
                     tag_color = excluded.tag_color,
                     created_at = excluded.created_at,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    parent_id = excluded.parent_id,
+                    tree_id = excluded.tree_id
                 """;
         try (JdbcTransaction.Handle handle = JdbcTransaction.openConnection(dataSource);
              PreparedStatement ps = handle.connection.prepareStatement(sql)) {
@@ -64,6 +66,16 @@ public class JdbcTaskRepository implements TaskRepository {
             ps.setString(8, tag != null ? tag.getColorHex() : null);
             ps.setString(9, createdAt != null ? createdAt.toString() : LocalDateTime.now().toString());
             ps.setString(10, updatedAt != null ? updatedAt.toString() : LocalDateTime.now().toString());
+            if (task.getParentId() == null) {
+                ps.setNull(11, java.sql.Types.INTEGER);
+            } else {
+                ps.setLong(11, task.getParentId());
+            }
+            if (task.getTreeId() == null) {
+                ps.setNull(12, java.sql.Types.INTEGER);
+            } else {
+                ps.setLong(12, task.getTreeId());
+            }
             ps.executeUpdate();
         } catch (SQLException e) {
             log.error("Не удалось сохранить задачу {}", task.getId(), e);
@@ -129,6 +141,12 @@ public class JdbcTaskRepository implements TaskRepository {
 
         LocalDateTime updatedAt = LocalDateTime.parse(rs.getString("updated_at"));
 
+        long rawParentId = rs.getLong("parent_id");
+        Long parentId = rs.wasNull() ? null : rawParentId;
+
+        long rawTreeId = rs.getLong("tree_id");
+        Long treeId = rs.wasNull() ? null : rawTreeId;
+
         return new Task(
                 rs.getLong("id"),
                 rs.getString("name"),
@@ -137,7 +155,9 @@ public class JdbcTaskRepository implements TaskRepository {
                 TaskStatus.valueOf(rs.getString("status")),
                 rs.getInt("priority"),
                 targetTime,
-                updatedAt
+                updatedAt,
+                parentId,
+                treeId
         );
     }
 }
