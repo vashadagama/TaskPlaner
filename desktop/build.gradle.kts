@@ -24,10 +24,32 @@ dependencies {
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 
+val encodingJvmArgs = listOf(
+    "--enable-native-access=ALL-UNNAMED",
+    "-Dfile.encoding=UTF-8",
+    "-Dstdout.encoding=UTF-8",
+    "-Dstderr.encoding=UTF-8",
+    "-Dstdin.encoding=UTF-8"
+)
+
 tasks.test {
     useJUnitPlatform()
 }
 
 application {
-    mainClass.set("app.Main")
+    mainClass.set("app.DesktopApp")
+    applicationDefaultJvmArgs = encodingJvmArgs
+}
+
+tasks.named<JavaExec>("run") {
+    standardInput = System.`in`
+}
+
+tasks.register<JavaExec>("runConsole") {
+    group = "application"
+    description = "Запуск консольного интерфейса Task Manager"
+    mainClass.set("app.ConsoleApp")
+    classpath = sourceSets["main"].runtimeClasspath
+    standardInput = System.`in`
+    jvmArgs = encodingJvmArgs
 }
