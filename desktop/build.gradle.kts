@@ -53,3 +53,12 @@ tasks.register<JavaExec>("runConsole") {
     standardInput = System.`in`
     jvmArgs = encodingJvmArgs
 }
+
+tasks.register<JavaExec>("seedDemo") {
+    group = "application"
+    description = "Создать/пересоздать демонстрационные деревья «Моя жизнь» в рабочей tasks.db"
+    mainClass.set("app.DemoLifeSeeder")
+    classpath = sourceSets["main"].runtimeClasspath
+    workingDir = rootProject.projectDir
+    jvmArgs = encodingJvmArgs
+}
