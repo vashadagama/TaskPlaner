@@ -4,9 +4,12 @@ import app.exception.ValidationException;
 import app.model.DependencyKind;
 import app.model.Task;
 import app.model.TaskDependency;
+import app.model.TaskEntry;
 import app.model.TaskStatus;
 import app.model.TaskTag;
 import app.repository.DependencyRepository;
+import app.repository.EntryRepository;
+import app.repository.ExitRepository;
 import app.repository.TaskRepository;
 import app.repository.TransactionRunner;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,6 +37,8 @@ class GraphServiceTest {
 
     private InMemoryTaskRepository taskRepository;
     private InMemoryDependencyRepository dependencyRepository;
+    private InMemoryExitRepository exitRepository;
+    private InMemoryEntryRepository entryRepository;
     private GraphService graphService;
     private TaskService taskService;
 
@@ -41,8 +46,18 @@ class GraphServiceTest {
     void setUp() {
         taskRepository = new InMemoryTaskRepository();
         dependencyRepository = new InMemoryDependencyRepository();
+        exitRepository = new InMemoryExitRepository();
+        entryRepository = new InMemoryEntryRepository();
         graphService = new GraphService(taskRepository, dependencyRepository);
-        taskService = new TaskService(taskRepository, dependencyRepository, null, TransactionRunner.direct());
+        taskService = new TaskService(
+                taskRepository,
+                dependencyRepository,
+                null,
+                null,
+                exitRepository,
+                entryRepository,
+                TransactionRunner.direct()
+        );
     }
 
     @Test
@@ -422,6 +437,8 @@ class GraphServiceTest {
         addChildTask(4, "Глубокая подзадача", 2L);
         addTask(5, "Следующая на уровне родителя", 0, null);
         taskService.addDependency(1, 5);
+        taskService.addExit(4L);
+        taskService.addExit(2L);
 
         // Родителя нельзя отметить выполненным, пока подзадачи не закрыты.
         ValidationException parentDone = assertThrows(ValidationException.class,
@@ -510,6 +527,35 @@ class GraphServiceTest {
 
     private static List<Long> ids(List<Task> tasks) {
         return tasks.stream().map(Task::getId).collect(Collectors.toList());
+    }
+
+    @Test
+    void entriesAllowOnlyDirectChildrenAndDoNotAffectGraph() {
+        addTask(1, "Родитель", 0, null);
+        addChildTask(2, "Прямой потомок", 1L);
+        addChildTask(3, "Внук", 2L);
+        addChildTask(4, "Второй потомок", 1L);
+        addChildTask(5, "Третий потомок", 1L);
+
+        List<Long> readyBefore = ids(graphService.getReadyTasks());
+        taskService.addEntry(1, 2);
+        assertTrue(taskService.hasEntry(1, 2));
+        assertThrows(ValidationException.class, () -> taskService.addEntry(1, 2));
+        assertThrows(ValidationException.class, () -> taskService.addEntry(1, 3));
+        assertTrue(dependencyRepository.findAll().isEmpty());
+        assertEquals(readyBefore, ids(graphService.getReadyTasks()));
+
+        taskService.addEntry(1, 4);
+        assertThrows(ValidationException.class, () -> taskService.changeEntryTarget(1, 2, 4));
+        assertTrue(taskService.hasEntry(1, 2));
+
+        taskService.changeEntryTarget(1, 2, 5);
+        assertFalse(taskService.hasEntry(1, 2));
+        assertTrue(taskService.hasEntry(1, 5));
+        assertTrue(taskService.hasEntry(1, 4));
+
+        taskService.deleteTask(1);
+        assertTrue(taskService.findAllEntries().isEmpty());
     }
 
     private static class InMemoryTaskRepository implements TaskRepository {
@@ -604,6 +650,87 @@ class GraphServiceTest {
                     .map(TaskDependency::toId)
                     .sorted()
                     .collect(Collectors.toList());
+        }
+    }
+
+    @Test
+    void parentCompletesOnlyByGreenExitAndExitRequiresSubtask() {
+        addTask(1, "Родитель", 0, null);
+        addChildTask(2, "Первая", 1L);
+        addChildTask(3, "Вторая", 1L);
+
+        taskService.changeStatus(2L, TaskStatus.DONE);
+        taskService.changeStatus(3L, TaskStatus.DONE);
+        assertEquals(TaskStatus.TODO, taskRepository.findById(1L).orElseThrow().getStatus());
+        assertFalse(graphService.isEffectivelyDone(1L));
+
+        ValidationException rootExit = assertThrows(ValidationException.class,
+                () -> taskService.addExit(1L));
+        assertTrue(rootExit.getMessage().contains("подзадачи"));
+
+        taskService.addExit(2L);
+        assertEquals(TaskStatus.DONE, taskRepository.findById(1L).orElseThrow().getStatus());
+        assertTrue(graphService.isEffectivelyDone(1L));
+        assertTrue(taskService.isExitGreen(2L));
+
+        taskService.removeExit(2L);
+        assertEquals(TaskStatus.IN_PROGRESS, taskRepository.findById(1L).orElseThrow().getStatus());
+        assertFalse(graphService.isEffectivelyDone(1L));
+    }
+
+    private static class InMemoryEntryRepository implements EntryRepository {
+        private final Set<String> entries = new LinkedHashSet<>();
+
+        @Override
+        public void add(long parentId, long taskId) {
+            entries.add(parentId + ":" + taskId);
+        }
+
+        @Override
+        public void remove(long parentId, long taskId) {
+            entries.remove(parentId + ":" + taskId);
+        }
+
+        @Override
+        public void removeAllForTask(long taskId) {
+            entries.removeIf(key -> {
+                String[] parts = key.split(":");
+                return Long.parseLong(parts[0]) == taskId || Long.parseLong(parts[1]) == taskId;
+            });
+        }
+
+        @Override
+        public List<TaskEntry> findAll() {
+            List<TaskEntry> result = new ArrayList<>();
+            for (String key : entries) {
+                String[] parts = key.split(":");
+                result.add(new TaskEntry(Long.parseLong(parts[0]), Long.parseLong(parts[1])));
+            }
+            return result;
+        }
+    }
+
+    private static class InMemoryExitRepository implements ExitRepository {
+        private final Set<Long> taskIds = new LinkedHashSet<>();
+
+        @Override
+        public void add(long taskId) {
+            taskIds.add(taskId);
+        }
+
+        @Override
+        public void remove(long taskId) {
+            taskIds.remove(taskId);
+        }
+
+        @Override
+        public void removeAllForTask(long taskId) {
+            taskIds.remove(taskId);
+        }
+
+        @Override
+        public List<Long> findAllTaskIds() {
+            return new ArrayList<>(taskIds);
         }
     }
 }

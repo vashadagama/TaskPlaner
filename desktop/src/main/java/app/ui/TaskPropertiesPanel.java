@@ -5,6 +5,7 @@ import app.exception.ValidationException;
 import app.model.DependencyKind;
 import app.model.Task;
 import app.model.TaskDependency;
+import app.model.TaskEntry;
 import app.model.TaskStatus;
 import app.model.TaskTag;
 import app.service.TaskService;
@@ -26,6 +27,9 @@ import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.ScrollPaneConstants;
 import javax.swing.SpinnerNumberModel;
+import javax.swing.Timer;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.border.EmptyBorder;
 import javax.swing.border.LineBorder;
 import java.awt.BorderLayout;
@@ -34,6 +38,10 @@ import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.Font;
 import java.awt.GridLayout;
+import java.awt.event.FocusAdapter;
+import java.awt.event.FocusEvent;
+import java.awt.event.KeyAdapter;
+import java.awt.event.KeyEvent;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -74,6 +82,10 @@ public class TaskPropertiesPanel extends JPanel {
     private final JLabel parentLabel;
     private final JLabel metaLabel;
     private final JLabel errorLabel;
+    private final Timer autoSaveTimer;
+    private boolean updating;
+    private boolean dirty;
+    private boolean refreshPending;
     private Task currentTask;
 
     public TaskPropertiesPanel(
@@ -103,16 +115,19 @@ public class TaskPropertiesPanel extends JPanel {
         this.onCloseRequested = onCloseRequested;
 
         setLayout(new BorderLayout());
-        setPreferredSize(new Dimension(336, 0));
+        setPreferredSize(new Dimension(320, 0));
         setBackground(OmarchyTheme.SURFACE);
         setBorder(javax.swing.BorderFactory.createCompoundBorder(
                 javax.swing.BorderFactory.createMatteBorder(0, 1, 0, 0, OmarchyTheme.BORDER),
-                new EmptyBorder(14, 14, 14, 14)
+                new EmptyBorder(14, 13, 13, 13)
         ));
+
+        autoSaveTimer = new Timer(500, e -> persistCurrentTask(false));
+        autoSaveTimer.setRepeats(false);
 
         JPanel header = new JPanel(new BorderLayout(8, 0));
         header.setOpaque(false);
-        header.setBorder(new EmptyBorder(0, 0, 10, 0));
+        header.setBorder(new EmptyBorder(0, 0, 9, 0));
         JLabel title = new JLabel("СВОЙСТВА");
         title.setFont(OmarchyTheme.mono(Font.BOLD, 12));
         title.setForeground(OmarchyTheme.ACCENT);
@@ -241,18 +256,17 @@ public class TaskPropertiesPanel extends JPanel {
         errorLabel.setVisible(false);
         formPanel.add(errorLabel);
 
-        JPanel buttonRow = new JPanel(new GridLayout(1, 2, 8, 0));
+        JPanel buttonRow = new JPanel(new GridLayout(1, 1, 8, 0));
         buttonRow.setOpaque(false);
         buttonRow.setAlignmentX(Component.LEFT_ALIGNMENT);
         buttonRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, 38));
-        JButton saveButton = OmarchyTheme.button("СОХРАНИТЬ", OmarchyTheme.ButtonKind.PRIMARY);
         JButton deleteButton = OmarchyTheme.button("УДАЛИТЬ", OmarchyTheme.ButtonKind.DANGER);
-        saveButton.addActionListener(e -> saveCurrentTask());
         deleteButton.addActionListener(e -> onDeleteRequested.run());
-        buttonRow.add(saveButton);
         buttonRow.add(deleteButton);
         formPanel.add(buttonRow);
         formPanel.setVisible(false);
+
+        installAutoSaveListeners();
 
         formScroll = new JScrollPane(formPanel);
         formScroll.setBorder(javax.swing.BorderFactory.createEmptyBorder());
@@ -280,22 +294,34 @@ public class TaskPropertiesPanel extends JPanel {
 
         field.setAlignmentX(Component.LEFT_ALIGNMENT);
         if (field instanceof JTextField textField) {
-            textField.setMaximumSize(new Dimension(Integer.MAX_VALUE, 34));
+            textField.setMaximumSize(new Dimension(Integer.MAX_VALUE, 32));
         } else if (field instanceof JComboBox<?> comboBox) {
             comboBox.setMaximumSize(new Dimension(Integer.MAX_VALUE, 30));
         } else if (field instanceof JSpinner spinner) {
-            spinner.setMaximumSize(new Dimension(Integer.MAX_VALUE, 34));
+            spinner.setMaximumSize(new Dimension(Integer.MAX_VALUE, 32));
         } else if (field instanceof ColorPalettePicker picker) {
-            picker.setMaximumSize(new Dimension(Integer.MAX_VALUE, 34));
+            picker.setMaximumSize(new Dimension(Integer.MAX_VALUE, 32));
         } else if (field instanceof JScrollPane scrollPane) {
             scrollPane.setAlignmentX(Component.LEFT_ALIGNMENT);
         }
         parent.add(field);
-        parent.add(Box.createVerticalStrut(9));
+        parent.add(Box.createVerticalStrut(8));
     }
 
     public void setTask(Task task) {
+        autoSaveTimer.stop();
+        updating = true;
+        try {
+            applyTask(task);
+        } finally {
+            updating = false;
+        }
+    }
+
+    private void applyTask(Task task) {
         this.currentTask = task;
+        dirty = false;
+        refreshPending = false;
         clearError();
         if (task == null) {
             emptyLabel.setVisible(true);
@@ -342,10 +368,10 @@ public class TaskPropertiesPanel extends JPanel {
 
     private void updateQuickComplete(Task task) {
         if (!taskService.findChildren(task.getId()).isEmpty()) {
-            quickCompleteButton.setText("ЗАВЕРШИТСЯ ПОСЛЕ ПОДЗАДАЧ");
+            quickCompleteButton.setText("ЖДЁТ ЗЕЛЁНОЙ СТРЕЛКИ ВЫХОДА");
             quickCompleteButton.setEnabled(false);
             quickCompleteButton.setToolTipText(
-                    "Родительская задача завершается автоматически, когда выполнены все подзадачи");
+                    "Родительская задача завершается автоматически, когда зелёной становится стрелка выхода из подгруппы");
             return;
         }
         quickCompleteButton.setEnabled(true);
@@ -428,7 +454,10 @@ public class TaskPropertiesPanel extends JPanel {
         List<TaskDependency> related = taskService.findAllDependencies().stream()
                 .filter(dependency -> dependency.fromId() == taskId || dependency.toId() == taskId)
                 .toList();
-        if (related.isEmpty()) {
+        List<TaskEntry> entryLinks = taskService.findAllEntries().stream()
+                .filter(entry -> entry.parentId() == taskId || entry.taskId() == taskId)
+                .toList();
+        if (related.isEmpty() && entryLinks.isEmpty()) {
             JLabel none = new JLabel("Нет зависимостей");
             none.setFont(OmarchyTheme.sans(Font.PLAIN, 10));
             none.setForeground(OmarchyTheme.TEXT_FAINT);
@@ -481,6 +510,34 @@ public class TaskPropertiesPanel extends JPanel {
 
             row.add(label, BorderLayout.CENTER);
             row.add(actions, BorderLayout.EAST);
+            dependenciesBox.add(row);
+            dependenciesBox.add(Box.createVerticalStrut(3));
+        }
+
+        for (TaskEntry entry : entryLinks) {
+            boolean incoming = entry.taskId() == taskId;
+            long otherId = incoming ? entry.parentId() : entry.taskId();
+            String otherName = namesById.getOrDefault(otherId, "ID " + otherId);
+            String text = incoming
+                    ? "↙ " + otherName + "  · вход от родителя"
+                    : "↘ " + otherName + "  · входная линия";
+
+            JPanel row = new JPanel(new BorderLayout(6, 0));
+            row.setOpaque(false);
+            row.setAlignmentX(Component.LEFT_ALIGNMENT);
+            row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 26));
+
+            JLabel label = new JLabel(text);
+            label.setFont(OmarchyTheme.sans(Font.PLAIN, 11));
+            label.setForeground(OmarchyTheme.ACCENT);
+            label.setToolTipText("Входная линия от линии под названием родителя к подзадаче");
+
+            JButton removeButton = OmarchyTheme.compactButton("×", OmarchyTheme.ButtonKind.DANGER);
+            removeButton.setToolTipText("Удалить входную линию");
+            removeButton.addActionListener(e -> removeEntry(entry.parentId(), entry.taskId()));
+
+            row.add(label, BorderLayout.CENTER);
+            row.add(removeButton, BorderLayout.EAST);
             dependenciesBox.add(row);
             dependenciesBox.add(Box.createVerticalStrut(3));
         }
@@ -545,6 +602,19 @@ public class TaskPropertiesPanel extends JPanel {
         }
     }
 
+    private void removeEntry(long parentId, long taskId) {
+        try {
+            taskService.removeEntry(parentId, taskId);
+            onStatus.accept("Входная линия удалена: " + parentId + " → " + taskId);
+            onChanged.run();
+        } catch (ValidationException e) {
+            showError("Нельзя удалить входную линию", e.getMessage());
+        } catch (DataAccessException e) {
+            log.error("Не удалось удалить входную линию {} -> {}", parentId, taskId, e);
+            showError("Ошибка сохранения", "Не удалось удалить входную линию: " + e.getMessage());
+        }
+    }
+
     private void removeDependency(long fromId, long toId) {
         try {
             taskService.removeDependency(fromId, toId);
@@ -566,10 +636,93 @@ public class TaskPropertiesPanel extends JPanel {
         nameField.selectAll();
     }
 
-    private void saveCurrentTask() {
-        if (currentTask == null) {
+    private void installAutoSaveListeners() {
+        DocumentListener fieldListener = new DocumentListener() {
+            @Override
+            public void insertUpdate(DocumentEvent e) {
+                scheduleAutoSave();
+            }
+
+            @Override
+            public void removeUpdate(DocumentEvent e) {
+                scheduleAutoSave();
+            }
+
+            @Override
+            public void changedUpdate(DocumentEvent e) {
+                scheduleAutoSave();
+            }
+        };
+        nameField.getDocument().addDocumentListener(fieldListener);
+        descriptionArea.getDocument().addDocumentListener(fieldListener);
+        targetField.getDocument().addDocumentListener(fieldListener);
+        tagNameField.getDocument().addDocumentListener(fieldListener);
+        colorPicker.getColorField().getDocument().addDocumentListener(fieldListener);
+
+        statusCombo.addActionListener(e -> {
+            if (!updating) {
+                persistCurrentTask(true);
+            }
+        });
+        prioritySpinner.addChangeListener(e -> {
+            if (!updating) {
+                scheduleAutoSave();
+            }
+        });
+
+        FocusAdapter flushOnBlur = new FocusAdapter() {
+            @Override
+            public void focusLost(FocusEvent e) {
+                flushAutoSave();
+            }
+        };
+        nameField.addFocusListener(flushOnBlur);
+        descriptionArea.addFocusListener(flushOnBlur);
+        targetField.addFocusListener(flushOnBlur);
+        tagNameField.addFocusListener(flushOnBlur);
+        colorPicker.getColorField().addFocusListener(flushOnBlur);
+
+        KeyAdapter enterFlush = new KeyAdapter() {
+            @Override
+            public void keyPressed(KeyEvent e) {
+                if (e.getKeyCode() == KeyEvent.VK_ENTER && !e.isShiftDown()) {
+                    flushAutoSave();
+                    e.consume();
+                }
+            }
+        };
+        nameField.addKeyListener(enterFlush);
+        targetField.addKeyListener(enterFlush);
+        tagNameField.addKeyListener(enterFlush);
+        colorPicker.getColorField().addKeyListener(enterFlush);
+    }
+
+    private void scheduleAutoSave() {
+        if (updating || currentTask == null) {
             return;
         }
+        dirty = true;
+        autoSaveTimer.restart();
+    }
+
+    private void flushAutoSave() {
+        if (updating || currentTask == null) {
+            return;
+        }
+        autoSaveTimer.stop();
+        if (dirty) {
+            persistCurrentTask(true);
+        } else if (refreshPending) {
+            refreshPending = false;
+            onChanged.run();
+        }
+    }
+
+    private void persistCurrentTask(boolean notifyChanged) {
+        if (currentTask == null || updating) {
+            return;
+        }
+        autoSaveTimer.stop();
         long taskId = currentTask.getId();
         try {
             LocalDateTime targetTime = parseTargetTime(targetField.getText());
@@ -580,17 +733,37 @@ public class TaskPropertiesPanel extends JPanel {
             currentTask.setStatus((TaskStatus) statusCombo.getSelectedItem());
             currentTask.setTargetTime(targetTime);
             taskService.updateTask(currentTask);
+            dirty = false;
             clearError();
             onStatus.accept("Задача сохранена: " + currentTask.getName());
-            onChanged.run();
+            if (notifyChanged) {
+                refreshPending = false;
+                onChanged.run();
+            } else {
+                refreshPending = true;
+            }
         } catch (ValidationException e) {
-            reloadFromDatabase(taskId);
-            showError("Ошибка проверки", e.getMessage());
+            if (notifyChanged) {
+                reloadFromDatabase(taskId);
+            }
+            showAutoSaveError(e.getMessage());
         } catch (DataAccessException e) {
             log.error("Не удалось сохранить задачу {}", taskId, e);
-            reloadFromDatabase(taskId);
-            showError("Ошибка сохранения", "Не удалось сохранить задачу: " + e.getMessage());
+            if (notifyChanged) {
+                reloadFromDatabase(taskId);
+            }
+            showAutoSaveError("Не удалось сохранить задачу: " + e.getMessage());
         }
+    }
+
+    private void showAutoSaveError(String message) {
+        onStatus.accept(message);
+        String html = "<html><div style='width:250px'>" + escapeHtml(message) + "</div></html>";
+        errorLabel.setText(html);
+        errorLabel.setToolTipText(message);
+        errorLabel.setVisible(true);
+        revalidate();
+        repaint();
     }
 
     private LocalDateTime parseTargetTime(String raw) {

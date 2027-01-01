@@ -375,7 +375,7 @@ public final class OmarchyTheme {
             setContentAreaFilled(false);
             setOpaque(false);
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-            setBorder(new EmptyBorder(compact ? 4 : 9, compact ? 9 : 15, compact ? 4 : 9, compact ? 9 : 15));
+            setBorder(new EmptyBorder(compact ? 4 : 8, compact ? 10 : 14, compact ? 4 : 8, compact ? 10 : 14));
             addMouseListener(new MouseAdapter() {
                 @Override
                 public void mouseEntered(MouseEvent e) {
@@ -424,10 +424,10 @@ public final class OmarchyTheme {
                 };
             }
             g2.setColor(fill);
-            g2.fillRoundRect(0, 0, width - 1, height - 1, 12, 12);
+            g2.fillRoundRect(0, 0, width - 1, height - 1, 10, 10);
             if (kind != ButtonKind.PRIMARY) {
                 g2.setColor(kind == ButtonKind.DANGER ? RED : BORDER);
-                g2.drawRoundRect(0, 0, width - 1, height - 1, 12, 12);
+                g2.drawRoundRect(0, 0, width - 1, height - 1, 10, 10);
             }
             String text = getText();
             FontMetrics metrics = g2.getFontMetrics(getFont());

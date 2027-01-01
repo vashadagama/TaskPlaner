@@ -28,7 +28,10 @@ public class DatabaseMigrator {
             "V2__subtasks.sql",
             "V3__life_trees.sql",
             "V4__manual_positions.sql",
-            "V5__dependency_kind.sql"
+            "V5__dependency_kind.sql",
+            "V6__exit_arrows.sql",
+            "V7__entry_links.sql",
+            "V8__manual_arrow_routes.sql"
     );
 
     private final DataSource dataSource;

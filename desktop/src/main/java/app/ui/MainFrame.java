@@ -46,7 +46,7 @@ public class MainFrame extends JFrame {
             GraphService graphService,
             LayoutRepository layoutRepository
     ) {
-        super("Task Planner — Omarchy");
+        super("Task Planner");
         this.taskService = taskService;
         this.graphService = graphService;
         this.layoutRepository = layoutRepository;
@@ -142,34 +142,27 @@ public class MainFrame extends JFrame {
                 new EmptyBorder(7, 14, 7, 14)
         ));
 
-        JPanel brand = new JPanel();
+        JPanel brand = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
         brand.setOpaque(false);
-        brand.setLayout(new javax.swing.BoxLayout(brand, javax.swing.BoxLayout.X_AXIS));
 
-        JLabel mark = new JLabel("●");
-        mark.setFont(OmarchyTheme.sans(Font.BOLD, 16));
-        mark.setForeground(OmarchyTheme.GREEN);
-        mark.setBorder(new EmptyBorder(0, 0, 0, 9));
-        brand.add(mark);
-
-        JLabel title = new JLabel("TASK PLANNER");
-        title.setFont(OmarchyTheme.mono(Font.BOLD, 13));
+        JLabel title = new JLabel("Task Planner");
+        title.setFont(OmarchyTheme.sans(Font.BOLD, 15));
         title.setForeground(OmarchyTheme.TEXT);
         brand.add(title);
 
-        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
         actions.setOpaque(false);
 
-        JButton newTaskButton = OmarchyTheme.compactButton("+ ЗАДАЧА", OmarchyTheme.ButtonKind.PRIMARY);
-        newTaskButton.setToolTipText("Создать задачу в выбранном дереве на свободном месте");
+        JButton newTaskButton = OmarchyTheme.compactButton("+ Задача", OmarchyTheme.ButtonKind.PRIMARY);
+        newTaskButton.setToolTipText("Создать задачу внутри самой глубокой открытой подгруппы или на верхнем уровне");
         newTaskButton.addActionListener(e -> createTaskAtCenter());
 
-        addSubtaskButton = OmarchyTheme.compactButton("+ ПОДЗАДАЧА", OmarchyTheme.ButtonKind.SECONDARY);
+        addSubtaskButton = OmarchyTheme.compactButton("+ Подзадача", OmarchyTheme.ButtonKind.SECONDARY);
         addSubtaskButton.setToolTipText("Добавить подзадачу к выбранной задаче (до 10 уровней вложенности)");
         addSubtaskButton.setEnabled(false);
         addSubtaskButton.addActionListener(e -> createSubtaskForSelected());
 
-        JButton deleteButton = OmarchyTheme.compactButton("УДАЛИТЬ", OmarchyTheme.ButtonKind.DANGER);
+        JButton deleteButton = OmarchyTheme.compactButton("Удалить", OmarchyTheme.ButtonKind.DANGER);
         deleteButton.setToolTipText("Удалить выбранную задачу вместе с подзадачами, связями и позициями");
         deleteButton.addActionListener(e -> {
             if (selectedTaskId != null) {
@@ -179,14 +172,14 @@ public class MainFrame extends JFrame {
             }
         });
 
-        JButton autoLayoutButton = OmarchyTheme.compactButton("РАЗЛОЖИТЬ", OmarchyTheme.ButtonKind.SECONDARY);
+        JButton autoLayoutButton = OmarchyTheme.compactButton("Разложить", OmarchyTheme.ButtonKind.SECONDARY);
         autoLayoutButton.setToolTipText("Разложить задачи по слоям независимо в каждой группе подзадач и сбросить ручные позиции");
         autoLayoutButton.addActionListener(e -> {
             graphCanvas.autoLayout();
             refreshAll(selectedTaskId);
         });
 
-        JButton refreshButton = OmarchyTheme.compactButton("ОБНОВИТЬ", OmarchyTheme.ButtonKind.SECONDARY);
+        JButton refreshButton = OmarchyTheme.compactButton("Обновить", OmarchyTheme.ButtonKind.SECONDARY);
         refreshButton.setToolTipText("Перечитать задачи, зависимости, деревья и позиции из базы");
         refreshButton.addActionListener(e -> {
             refreshAll(selectedTaskId);
@@ -197,7 +190,7 @@ public class MainFrame extends JFrame {
         zoomOutButton.setToolTipText("Уменьшить масштаб");
         zoomOutButton.addActionListener(e -> graphCanvas.zoomOut());
 
-        JButton zoomResetButton = OmarchyTheme.compactButton("СБРОС", OmarchyTheme.ButtonKind.SECONDARY);
+        JButton zoomResetButton = OmarchyTheme.compactButton("Сброс", OmarchyTheme.ButtonKind.SECONDARY);
         zoomResetButton.setToolTipText("Вернуться к основному дереву «НАЧАЛО» и вписать его в экран");
         zoomResetButton.addActionListener(e -> graphCanvas.resetView());
 
@@ -230,15 +223,13 @@ public class MainFrame extends JFrame {
         statusLeft.setFont(OmarchyTheme.mono(Font.PLAIN, 9));
         statusLeft.setForeground(OmarchyTheme.TEXT_DIM);
         statusLeft.setToolTipText(
-                "Колесо мыши — масштаб (приближение раскрывает подзадачи до 10 уровней) · "
-                        + "перетаскивание карточки — изменить порядок по сетке · "
-                        + "перетаскивание наконечника стрелки — сменить цель зависимости · "
-                        + "перетаскивание пустого места — панорамирование · "
-                        + "двойной клик по пустому месту — новая задача в ближайшем дереве · "
-                        + "двойной клик по карточке — свойства · низ карточки → карточка — зависимость "
-                        + "(с Shift — необязательная пунктиром, с Alt/Ctrl — альтернативная ИЛИ штрихпунктиром) · "
-                        + "красные стрелки — условие ещё не выполнено, зелёные — путь пройден · "
-                        + "стрелки вниз — завершение задач"
+                "Колесо мыши — масштаб и раскрытие подзадач · "
+                        + "карточка — перемещение с плавным притяжением к сетке · "
+                        + "нижняя полоса карточки — потянуть связь к другой задаче · "
+                        + "линия под названием раскрытой задачи — потянуть входную линию к подзадаче · "
+                        + "наконечник стрелки — сменить цель · "
+                        + "пустое место — панорамирование, двойной клик — новая задача · "
+                        + "Shift — необязательная связь, Alt/Ctrl — альтернативная ИЛИ"
         );
 
         statusRight.setFont(OmarchyTheme.mono(Font.PLAIN, 9));
@@ -303,6 +294,13 @@ public class MainFrame extends JFrame {
             return;
         }
         selectedTaskId = taskId;
+        if (taskService.supportsTrees()) {
+            Long taskTreeId = resolveTaskTreeId(found.get());
+            if (taskTreeId != null && !taskTreeId.equals(selectedTreeId)) {
+                selectedTreeId = taskTreeId;
+                sidebar.setSelectedTree(taskTreeId);
+            }
+        }
         graphCanvas.setSelectedTaskId(taskId);
         propertiesPanel.setTask(found.get());
         propertiesPanel.setVisible(true);
@@ -315,6 +313,20 @@ public class MainFrame extends JFrame {
         revalidate();
         repaint();
         setStatus((focus ? "Фокус на задаче: " : "Выбрана задача: ") + found.get().getName());
+    }
+
+    private Long resolveTaskTreeId(Task task) {
+        Task current = task;
+        java.util.Set<Long> seen = new java.util.HashSet<>();
+        while (current != null && seen.add(current.getId())) {
+            if (current.getTreeId() != null) {
+                return current.getTreeId();
+            }
+            current = current.getParentId() == null
+                    ? null
+                    : taskService.findById(current.getParentId()).orElse(null);
+        }
+        return selectedTreeId;
     }
 
     private void clearSelection() {
@@ -336,6 +348,12 @@ public class MainFrame extends JFrame {
     }
 
     private void createTaskAtCenter() {
+        Long parentId = graphCanvas.creationParentId();
+        if (parentId != null) {
+            Point2D.Double position = graphCanvas.newSubtaskPosition(parentId);
+            createNodeAt(parentId, position.x, position.y, null);
+            return;
+        }
         Point2D.Double position = graphCanvas.newRootTaskPosition(
                 selectedTreeId == null ? -1L : selectedTreeId
         );

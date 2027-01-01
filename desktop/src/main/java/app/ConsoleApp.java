@@ -11,6 +11,10 @@ import app.model.TaskDependency;
 import app.model.TaskStatus;
 import app.model.TaskTag;
 import app.repository.DependencyRepository;
+import app.repository.EntryRepository;
+import app.repository.ExitRepository;
+import app.repository.JdbcExitRepository;
+import app.repository.JdbcEntryRepository;
 import app.repository.JdbcDependencyRepository;
 import app.repository.JdbcLayoutRepository;
 import app.repository.JdbcTaskRepository;
@@ -64,11 +68,15 @@ public class ConsoleApp {
         app.repository.TreeRepository treeRepository = new app.repository.JdbcTreeRepository(dataSource);
         TransactionRunner transactionRunner = new JdbcTransaction(dataSource);
 
+        ExitRepository exitRepository = new JdbcExitRepository(dataSource);
+        EntryRepository entryRepository = new JdbcEntryRepository(dataSource);
         TaskService taskService = new TaskService(
                 taskRepository,
                 dependencyRepository,
                 layoutRepository,
                 treeRepository,
+                exitRepository,
+                entryRepository,
                 transactionRunner
         );
         GraphService graphService = new GraphService(taskRepository, dependencyRepository);

@@ -59,6 +59,6 @@ tasks.register<JavaExec>("seedDemo") {
     description = "Создать/пересоздать демонстрационные деревья «Моя жизнь» в рабочей tasks.db"
     mainClass.set("app.DemoLifeSeeder")
     classpath = sourceSets["main"].runtimeClasspath
-    workingDir = rootProject.projectDir
+    workingDir = project.projectDir
     jvmArgs = encodingJvmArgs
 }

@@ -2,12 +2,16 @@ package app.ui;
 
 import app.exception.DataAccessException;
 import app.exception.ValidationException;
+import app.model.ArrowRoute;
+import app.model.ArrowRoutePoint;
 import app.model.DependencyKind;
 import app.model.Task;
 import app.model.TaskDependency;
+import app.model.TaskEntry;
 import app.model.TaskPosition;
 import app.model.TaskStatus;
 import app.model.TaskTree;
+import app.repository.ArrowRouteRepository;
 import app.repository.LayoutRepository;
 import app.repository.ManualLayoutRepository;
 import app.service.GraphService;
@@ -33,6 +37,7 @@ import java.awt.Shape;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
+import java.awt.geom.AffineTransform;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
@@ -85,7 +90,6 @@ public class GraphCanvas extends JPanel {
     private static final double MIN_ZOOM = 0.28;
     private static final double MAX_ZOOM = 24.0 * Math.pow(CHILD_SCALE, 9);
     private static final double DEFAULT_ZOOM = 1.0;
-    private static final double ANIM_SPEED = 0.20;
     private static final long FALLBACK_TREE_ID = -1L;
     private static final int ARROW_HEAD = 12;
     // Размеры стрелок задаются в экранных пикселях и делятся на zoom:
@@ -94,7 +98,8 @@ public class GraphCanvas extends JPanel {
     private static final double ARROW_THIN_PX = 1.25;
     private static final double ARROW_THICK_HEAD_PX = 10.5;
     private static final double ARROW_THIN_HEAD_PX = 7.0;
-    private static final double ARROW_CORNER_PX = 10.0;
+    private static final double ARROW_CORNER_PX = 12.0;
+    private static final double ARROW_PORT_SPACING = 18.0;
     private static final double ARROW_STUB_PX = 18.0;
     private static final double ARROW_SIDE_MARGIN_PX = 14.0;
     private static final double ARROW_ENDPOINT_HIT_PX = 15.0;
@@ -102,6 +107,10 @@ public class GraphCanvas extends JPanel {
     private static final double ARROW_OBSTACLE_PAD_PX = 4.0;
     private static final double ROUTE_EPS = 1e-4;
     private static final double DRAG_THRESHOLD_PX = 4.0;
+    private static final double EXIT_DROP_ZONE_PX = 72.0;
+    private static final double BOTTOM_DRAG_ZONE = 12.0;
+    private static final double CARD_RADIUS = 12.0;
+    private static final double ANIM_TAU_SECONDS = 0.085;
     // Невидимая сетка притяжения. Карточка 224×60 — это 8×3 клетки сетки,
     // поэтому и края, и центры карточек попадают на узлы; вложенные уровни
     // используют ту же сетку, умноженную на масштаб своего scope.
@@ -121,6 +130,7 @@ public class GraphCanvas extends JPanel {
         TASK,
         TREE_START,
         OUT_PORT,
+        ENTRY_HANDLE,
         EMPTY_INNER,
         COMPLETE_TOGGLE
     }
@@ -177,7 +187,8 @@ public class GraphCanvas extends JPanel {
 
     private enum ArrowStyle {
         THICK,
-        THIN
+        THIN,
+        ENTRY
     }
 
     private record ArrowSpec(
@@ -195,19 +206,49 @@ public class GraphCanvas extends JPanel {
             Long dependencyToId,
             boolean dashed,
             boolean dashDot,
-            Long targetTaskId
+            Long targetTaskId,
+            Long sourceTaskId
     ) {
         ArrowSpec withEnd(double newX2, double newY2) {
             return new ArrowSpec(x1, y1, newX2, newY2, fromHalfWidth, toHalfWidth,
                     style, color, alpha, gridScale, dependencyFromId, dependencyToId,
-                    dashed, dashDot, targetTaskId);
+                    dashed, dashDot, targetTaskId, sourceTaskId);
+        }
+
+        ArrowSpec withStart(double newX1) {
+            return new ArrowSpec(newX1, y1, x2, y2, fromHalfWidth, toHalfWidth,
+                    style, color, alpha, gridScale, dependencyFromId, dependencyToId,
+                    dashed, dashDot, targetTaskId, sourceTaskId);
         }
     }
 
-    private record ArrowHit(ArrowSpec arrow, Point2D.Double end, double distance, boolean endpoint) {
+    private record ArrowHit(
+            ArrowSpec arrow,
+            Point2D.Double end,
+            double distance,
+            boolean endpoint,
+            int segmentIndex
+    ) {
     }
 
-    private record BottomArrow(double worldX, double worldY, double alpha, boolean completed) {
+    private record LinkKey(
+            String kind,
+            long anchorTaskId,
+            long fromTaskId,
+            long toTaskId
+    ) {
+    }
+
+    private record ClosestSegment(double distance, int index, double x, double y) {
+    }
+
+    private record RouteHandle(Point2D.Double point, double angle) {
+    }
+
+    private record BottomArrow(double worldX, double worldY, double alpha, boolean completed, Long taskId) {
+    }
+
+    private record Underline(double x1, double x2, double y) {
     }
 
     private static final class Box {
@@ -258,14 +299,18 @@ public class GraphCanvas extends JPanel {
     private final Set<Long> blockedIds = new HashSet<>();
     private final Set<Long> completedIds = new HashSet<>();
     private List<TaskDependency> dependencies = new ArrayList<>();
+    private List<TaskEntry> entries = new ArrayList<>();
+    private final Set<Long> exitTaskIds = new HashSet<>();
     private Long mainTreeId;
 
     private final Map<Long, Box> boxes = new HashMap<>();
     private final Map<ScopeKey, Point2D.Double> scopeOrigins = new HashMap<>();
     private final Map<Long, Point2D.Double> childOrigins = new HashMap<>();
+    private final Map<Long, Underline> underlines = new HashMap<>();
     private final Map<Long, NodeMeasure> measures = new HashMap<>();
     private final Map<ScopeKey, ScopeMeasure> scopeMeasures = new HashMap<>();
     private List<ArrowSpec> arrows = List.of();
+    private final Map<LinkKey, List<Point2D.Double>> manualArrowRoutes = new HashMap<>();
     private List<BottomArrow> bottomArrows = List.of();
     private List<Point2D.Double> lastCompletionArrowStarts = List.of();
 
@@ -273,17 +318,22 @@ public class GraphCanvas extends JPanel {
     private Long activeExpandId;
     private Long hoveredTaskId;
     private Long hoveredLinkTargetId;
+    private Long hoveredPortTaskId;
+    private Long hoveredEntryParentId;
     private Long draggingTreeId;
     private Point2D.Double dragStartWorld;
     private Point2D.Double dragStartTreePosition;
     private boolean draggingMoved;
     private Long draggingTaskId;
     private Point2D.Double dragStartLocal;
+    private Point2D.Double dragVisualLocal;
     private boolean draggingTaskMoved;
     private boolean dragJustMoved;
     private Long linkingFromId;
     private ScopeKey linkingScope;
     private Point2D.Double linkSourceWorld;
+    private boolean linkingToBottom;
+    private boolean linkingFromEntry;
     private Long hoveredArrowFromId;
     private Long hoveredArrowToId;
     private Long retargetFromId;
@@ -295,18 +345,26 @@ public class GraphCanvas extends JPanel {
     private ArrowStyle retargetStyle = ArrowStyle.THIN;
     private boolean retargetDashed;
     private boolean retargetDashDot;
+    private boolean retargetEntry;
     private Long retargetTargetId;
     private Point2D.Double mouseWorld;
     private boolean panning;
     private Point panAnchorScreen;
     private double panAnchorPanX;
     private double panAnchorPanY;
+    private LinkKey draggingRouteKey;
+    private List<Point2D.Double> draggingRouteBasePoints;
+    private int draggingRouteSegment = -1;
+    private Point2D.Double draggingRouteStartWorld;
+    private double draggingRouteGridScale = 1.0;
+    private boolean draggingRouteMoved;
 
     private double zoom = DEFAULT_ZOOM;
     private double panX;
     private double panY;
     private boolean viewInitialized;
     private Timer animationTimer;
+    private long lastAnimationNanos;
 
     public GraphCanvas(
             TaskService taskService,
@@ -404,8 +462,11 @@ public class GraphCanvas extends JPanel {
         loadTrees();
         rebuildScopes();
         loadDependencies();
+        loadEntries();
         loadPositions();
         loadManualPositions();
+        loadManualArrowRoutes();
+        loadExits();
         computeDepths();
 
         readyIds.clear();
@@ -433,6 +494,8 @@ public class GraphCanvas extends JPanel {
         if (linkingFromId != null && !tasks.containsKey(linkingFromId)) {
             linkingFromId = null;
             linkingScope = null;
+            linkingToBottom = false;
+            linkingFromEntry = false;
         }
         if (activeExpandId != null && !tasks.containsKey(activeExpandId)) {
             activeExpandId = null;
@@ -442,6 +505,12 @@ public class GraphCanvas extends JPanel {
         }
         if (hoveredLinkTargetId != null && !tasks.containsKey(hoveredLinkTargetId)) {
             hoveredLinkTargetId = null;
+        }
+        if (hoveredPortTaskId != null && !tasks.containsKey(hoveredPortTaskId)) {
+            hoveredPortTaskId = null;
+        }
+        if (hoveredEntryParentId != null && !tasks.containsKey(hoveredEntryParentId)) {
+            hoveredEntryParentId = null;
         }
         if (!dependencyExists(hoveredArrowFromId, hoveredArrowToId)) {
             hoveredArrowFromId = null;
@@ -460,7 +529,13 @@ public class GraphCanvas extends JPanel {
         if (draggingTaskId != null && !tasks.containsKey(draggingTaskId)) {
             draggingTaskId = null;
             dragStartLocal = null;
+            dragVisualLocal = null;
             draggingTaskMoved = false;
+        }
+        if (draggingRouteKey != null
+                && (!tasks.containsKey(draggingRouteKey.anchorTaskId())
+                || !tasks.containsKey(draggingRouteKey.toTaskId()))) {
+            clearRouteDragState();
         }
         rebuildLayout();
         repaint();
@@ -515,6 +590,19 @@ public class GraphCanvas extends JPanel {
         }
     }
 
+    private void loadEntries() {
+        if (!taskService.supportsEntries()) {
+            entries = new ArrayList<>();
+            return;
+        }
+        try {
+            entries = new ArrayList<>(taskService.findAllEntries());
+        } catch (DataAccessException e) {
+            log.error("Не удалось загрузить входные линии", e);
+            entries = new ArrayList<>();
+        }
+    }
+
     private void loadPositions() {
         positions.clear();
         for (TaskPosition position : layoutRepository.findAll()) {
@@ -537,6 +625,47 @@ public class GraphCanvas extends JPanel {
             }
         } catch (DataAccessException e) {
             log.error("Не удалось загрузить ручные позиции задач", e);
+        }
+    }
+
+    private void loadManualArrowRoutes() {
+        manualArrowRoutes.clear();
+        if (!(layoutRepository instanceof ArrowRouteRepository routeRepository)) {
+            return;
+        }
+        try {
+            Map<LinkKey, List<ArrowRoute>> grouped = new LinkedHashMap<>();
+            for (ArrowRoute route : routeRepository.findAllArrowRoutes()) {
+                LinkKey key = new LinkKey(
+                        route.linkKind(), route.anchorTaskId(), route.fromTaskId(), route.toTaskId());
+                grouped.computeIfAbsent(key, ignored -> new ArrayList<>()).add(route);
+            }
+            for (Map.Entry<LinkKey, List<ArrowRoute>> entry : grouped.entrySet()) {
+                List<ArrowRoute> rows = new ArrayList<>(entry.getValue());
+                rows.sort(java.util.Comparator.comparingInt(ArrowRoute::pointOrder));
+                List<Point2D.Double> offsets = new ArrayList<>();
+                for (ArrowRoute row : rows) {
+                    offsets.add(new Point2D.Double(row.dx(), row.dy()));
+                }
+                if (!offsets.isEmpty()) {
+                    manualArrowRoutes.put(entry.getKey(), List.copyOf(offsets));
+                }
+            }
+        } catch (DataAccessException e) {
+            log.error("Не удалось загрузить ручные маршруты стрелок", e);
+        }
+    }
+
+    private void loadExits() {
+        exitTaskIds.clear();
+        try {
+            for (Long taskId : taskService.findExitTaskIds()) {
+                if (tasks.containsKey(taskId)) {
+                    exitTaskIds.add(taskId);
+                }
+            }
+        } catch (DataAccessException e) {
+            log.error("Не удалось загрузить стрелки выхода из подгрупп", e);
         }
     }
 
@@ -605,6 +734,27 @@ public class GraphCanvas extends JPanel {
     public boolean isExpanded(long taskId) {
         Task task = tasks.get(taskId);
         return task != null && isExpandable(task) && progressFor(taskId) >= 0.5;
+    }
+
+    /** Самая глубокая (самая маленькая на экране) открытая задача или null для верхнего уровня. */
+    public Long creationParentId() {
+        Task best = null;
+        int bestDepth = -1;
+        double bestArea = Double.MAX_VALUE;
+        for (Task task : tasks.values()) {
+            if (!isExpanded(task.getId()) || !isTaskVisible(task)) {
+                continue;
+            }
+            int depth = depthOf(task.getId());
+            Box box = boxes.get(task.getId());
+            double area = box == null ? Double.MAX_VALUE : box.w * box.h;
+            if (depth > bestDepth || (depth == bestDepth && area < bestArea)) {
+                best = task;
+                bestDepth = depth;
+                bestArea = area;
+            }
+        }
+        return best == null ? null : best.getId();
     }
 
     public Point2D.Double newTaskPosition() {
@@ -798,6 +948,11 @@ public class GraphCanvas extends JPanel {
             if (layoutRepository instanceof ManualLayoutRepository manualRepository) {
                 manualRepository.clearManualPositions();
             }
+            if (layoutRepository instanceof ArrowRouteRepository routeRepository) {
+                routeRepository.clearArrowRoutes();
+            }
+            manualArrowRoutes.clear();
+            clearRouteDragState();
             manualPositions.clear();
             rebuildLayout();
             int laidOut = 0;
@@ -917,6 +1072,7 @@ public class GraphCanvas extends JPanel {
             animationTimer.setCoalesce(true);
         }
         if (!animationTimer.isRunning()) {
+            lastAnimationNanos = 0L;
             animationTimer.start();
         }
     }
@@ -925,14 +1081,22 @@ public class GraphCanvas extends JPanel {
         if (animationTimer != null && animationTimer.isRunning()) {
             animationTimer.stop();
         }
+        lastAnimationNanos = 0L;
     }
 
     private void tickAnimations() {
+        long nowNanos = System.nanoTime();
+        double dt = lastAnimationNanos == 0L
+                ? 0.016
+                : Math.max(0.001, Math.min(0.10, (nowNanos - lastAnimationNanos) / 1_000_000_000.0));
+        lastAnimationNanos = nowNanos;
+        double factor = 1.0 - Math.exp(-dt / ANIM_TAU_SECONDS);
         boolean any = false;
+        double minStep = Math.min(0.5, dt * 3.0);
         for (Task task : tasks.values()) {
             double target = targetProgress(task);
             double current = progressFor(task.getId());
-            double next = approach(current, target, ANIM_SPEED);
+            double next = approach(current, target, factor, minStep);
             if (Math.abs(next - current) > 1e-5) {
                 progress.put(task.getId(), next);
                 any = true;
@@ -949,12 +1113,12 @@ public class GraphCanvas extends JPanel {
         }
     }
 
-    private static double approach(double current, double target, double speed) {
+    private static double approach(double current, double target, double factor, double minStep) {
         if (current < target) {
-            return Math.min(target, current + Math.max((target - current) * speed, 0.008));
+            return Math.min(target, current + Math.max((target - current) * factor, minStep));
         }
         if (current > target) {
-            return Math.max(target, current - Math.max((current - target) * speed, 0.008));
+            return Math.max(target, current - Math.max((current - target) * factor, minStep));
         }
         return target;
     }
@@ -1064,32 +1228,31 @@ public class GraphCanvas extends JPanel {
             ScopeMeasure rootMeasure = measureScope(rootScope, new HashSet<>());
             placeScope(rootScope, tree.x(), tree.y() + START_H + START_GAP, rootMeasure);
 
-            List<Task> roots = childrenByScope.getOrDefault(rootScope, List.of());
-            Set<Long> incoming = new HashSet<>();
-            for (TaskDependency dep : depsByScope.getOrDefault(rootScope, List.of())) {
-                incoming.add(dep.toId());
-            }
-            for (Task task : roots) {
-                if (incoming.contains(task.getId())) {
-                    continue;
-                }
-                Box box = boxes.get(task.getId());
-                if (box == null) {
-                    continue;
-                }
-                computedArrows.add(new ArrowSpec(
-                        tree.x(), tree.y() + START_H,
-                        box.x + box.w / 2.0, box.y,
-                        START_W / 2.0, box.w / 2.0,
-                        ArrowStyle.THICK, OmarchyTheme.COMPLETION_ARROW, 1.0,
-                        1.0, null, null, false, false, task.getId()
-                ));
-            }
         }
 
+        updateUnderlines();
         for (TaskTree tree : trees.values()) {
-            collectScopeArrows(ScopeKey.root(tree.id()), true, computedArrows, computedBottom);
+            collectScopeArrows(ScopeKey.root(tree.id()), true, computedArrows);
         }
+        for (Long exitTaskId : exitTaskIds) {
+            Task source = tasks.get(exitTaskId);
+            Box box = boxes.get(exitTaskId);
+            if (source == null || box == null) {
+                continue;
+            }
+            double alpha = exitVisibility(source);
+            if (alpha <= 0.02) {
+                continue;
+            }
+            computedBottom.add(new BottomArrow(
+                    box.x + box.w / 2.0,
+                    box.y + box.h,
+                    alpha,
+                    completedIds.contains(exitTaskId),
+                    exitTaskId
+            ));
+        }
+        spreadSourcePorts(computedArrows);
         spreadTargetPorts(computedArrows);
         arrows = List.copyOf(computedArrows);
         bottomArrows = List.copyOf(computedBottom);
@@ -1249,6 +1412,22 @@ public class GraphCanvas extends JPanel {
         return Math.round(value / step) * step;
     }
 
+    /**
+     * Мягкое магнитное притяжение: вдали от узла карточка следует за курсором без
+     * рывков, а рядом с узлом плавно подтягивается к нему. Окончательная фиксация
+     * на узле происходит при отпускании.
+     */
+    private double magneticCoordinate(double raw, double snapped, double step) {
+        double threshold = 10.0 / Math.max(0.05, zoom);
+        double delta = snapped - raw;
+        double distance = Math.abs(delta);
+        if (distance >= threshold || distance >= step / 2.0) {
+            return raw;
+        }
+        double t = 1.0 - distance / threshold;
+        return raw + delta * t * t * 0.72;
+    }
+
     private static double ceilToStep(double value, double step) {
         if (!Double.isFinite(value) || step <= 1e-9) {
             return value;
@@ -1267,11 +1446,16 @@ public class GraphCanvas extends JPanel {
         scopeOrigins.put(scope, new Point2D.Double(centerX, topY));
         for (Task task : childrenByScope.getOrDefault(scope, List.of())) {
             Point2D.Double manual = manualPositions.get(task.getId());
-            Point2D.Double local = manual != null
-                    ? new Point2D.Double(
-                            snapCoordinate(manual.x, SNAP_GRID_X * taskScale(task.getId())),
-                            snapCoordinate(manual.y, SNAP_GRID_Y * taskScale(task.getId())))
-                    : measure.localPositions.get(task.getId());
+            Point2D.Double local;
+            if (Objects.equals(task.getId(), draggingTaskId) && dragVisualLocal != null) {
+                local = dragVisualLocal;
+            } else if (manual != null) {
+                local = new Point2D.Double(
+                        snapCoordinate(manual.x, SNAP_GRID_X * taskScale(task.getId())),
+                        snapCoordinate(manual.y, SNAP_GRID_Y * taskScale(task.getId())));
+            } else {
+                local = measure.localPositions.get(task.getId());
+            }
             NodeMeasure taskMeasure = measures.get(task.getId());
             if (local == null || taskMeasure == null) {
                 continue;
@@ -1295,51 +1479,47 @@ public class GraphCanvas extends JPanel {
         }
     }
 
+    private void updateUnderlines() {
+        underlines.clear();
+        for (Task task : tasks.values()) {
+            if (!hasChildren(task.getId())) {
+                continue;
+            }
+            Box box = boxes.get(task.getId());
+            if (box != null) {
+                underlines.put(task.getId(), underlineFor(task, box));
+            }
+        }
+    }
+
+    private Underline underlineFor(Task task, Box box) {
+        double scale = taskScale(task.getId());
+        double localWidth = Math.max(CARD_W, box.w / scale);
+        int maxWidth = (int) Math.max(80, Math.min(localWidth - 8.0, 620.0));
+        Font font = OmarchyTheme.sans(Font.BOLD, 14);
+        FontMetrics metrics = getFontMetrics(font);
+        String fitted = OmarchyTheme.ellipsize(task.getName(), metrics, maxWidth);
+        double lineWidth = Math.min(maxWidth, metrics.stringWidth(fitted) + 28.0);
+        double centerX = box.x + box.w / 2.0;
+        return new Underline(
+                centerX - lineWidth * scale / 2.0,
+                centerX + lineWidth * scale / 2.0,
+                box.y + 23.0 * scale
+        );
+    }
+
     private void collectScopeArrows(
             ScopeKey scope,
             boolean rootScope,
-            List<ArrowSpec> out,
-            List<BottomArrow> bottom
+            List<ArrowSpec> out
     ) {
+        collectEntryArrows(scope, out);
         List<Task> scopeTasks = childrenByScope.getOrDefault(scope, List.of());
         if (scopeTasks.isEmpty()) {
             return;
         }
         List<TaskDependency> scopeDeps = depsByScope.getOrDefault(scope, List.of());
-        Set<Long> incoming = new HashSet<>();
-        Set<Long> outgoing = new HashSet<>();
-        for (TaskDependency dep : scopeDeps) {
-            incoming.add(dep.toId());
-            outgoing.add(dep.fromId());
-        }
         double scopeGrid = scopeScale(scope);
-
-        if (!rootScope && scope.parentId() != null) {
-            Task parent = tasks.get(scope.parentId());
-            Box parentBox = parent == null ? null : boxes.get(parent.getId());
-            double parentP = parent == null ? 0.0 : progressFor(parent.getId());
-            if (parent != null && parentBox != null && parentP > 0.02) {
-                double parentScale = taskScale(parent.getId());
-                double startX = parentBox.x + parentBox.w / 2.0;
-                double startY = parentBox.y + headerHeight(parent) - 8.0 * parentScale;
-                for (Task task : scopeTasks) {
-                    if (incoming.contains(task.getId())) {
-                        continue;
-                    }
-                    Box box = boxes.get(task.getId());
-                    if (box == null) {
-                        continue;
-                    }
-                    out.add(new ArrowSpec(
-                            startX, startY,
-                            box.x + box.w / 2.0, box.y,
-                            parentBox.w / 2.0, box.w / 2.0,
-                            ArrowStyle.THIN, structureColor(task), parentP,
-                            scopeGrid, null, null, false, false, task.getId()
-                    ));
-                }
-            }
-        }
 
         for (TaskDependency dep : scopeDeps) {
             Task from = tasks.get(dep.fromId());
@@ -1365,7 +1545,8 @@ public class GraphCanvas extends JPanel {
                                 tailBox.w / 2.0, toBox.w / 2.0,
                                 ArrowStyle.THICK, color, 1.0,
                                 1.0, from.getId(), to.getId(),
-                                dep.optional() || dep.alternative(), dep.alternative(), to.getId()
+                                dep.optional() || dep.alternative(), dep.alternative(), to.getId(),
+                                tail.getId()
                         ));
                         drew = true;
                     }
@@ -1381,7 +1562,8 @@ public class GraphCanvas extends JPanel {
                                 fromBox.w / 2.0, toBox.w / 2.0,
                                 ArrowStyle.THICK, color, 1.0,
                                 1.0, from.getId(), to.getId(),
-                                dep.optional() || dep.alternative(), dep.alternative(), to.getId()
+                                dep.optional() || dep.alternative(), dep.alternative(), to.getId(),
+                                from.getId()
                         ));
                     }
                     continue;
@@ -1399,7 +1581,8 @@ public class GraphCanvas extends JPanel {
                         fromBox.w / 2.0, toBox.w / 2.0,
                         ArrowStyle.THICK, color, 1.0,
                         1.0, from.getId(), to.getId(),
-                        dep.optional() || dep.alternative(), dep.alternative(), to.getId()
+                        dep.optional() || dep.alternative(), dep.alternative(), to.getId(),
+                        from.getId()
                 ));
             } else {
                 Box fromBox = boxes.get(dep.fromId());
@@ -1416,42 +1599,72 @@ public class GraphCanvas extends JPanel {
                         fromBox.w / 2.0, toBox.w / 2.0,
                         ArrowStyle.THIN, dependencyColor(dep, from), parentP,
                         scopeGrid, from.getId(), to.getId(),
-                        dep.optional() || dep.alternative(), dep.alternative(), to.getId()
+                        dep.optional() || dep.alternative(), dep.alternative(), to.getId(),
+                        from.getId()
                 ));
-            }
-        }
-
-        if (rootScope) {
-            for (Task task : scopeTasks) {
-                if (outgoing.contains(task.getId())) {
-                    continue;
-                }
-                // У раскрытой карточки без подзадач самой карточки уже нет на холсте:
-                // завершающая стрелка рисуется только у реальных видимых хвостов.
-                if (progressFor(task.getId()) > 0.5 && !hasChildren(task.getId())) {
-                    continue;
-                }
-                List<Task> tails = terminalSources(task, new HashSet<>());
-                for (Task tail : tails) {
-                    Box box = boxes.get(tail.getId());
-                    if (box == null) {
-                        continue;
-                    }
-                    bottom.add(new BottomArrow(
-                            box.x + box.w / 2.0,
-                            box.y + box.h,
-                            1.0,
-                            completedIds.contains(task.getId())
-                    ));
-                }
             }
         }
 
         for (Task task : scopeTasks) {
             if (hasChildren(task.getId())) {
-                collectScopeArrows(ScopeKey.child(task.getId()), false, out, bottom);
+                collectScopeArrows(ScopeKey.child(task.getId()), false, out);
             }
         }
+    }
+
+    private void collectEntryArrows(ScopeKey scope, List<ArrowSpec> out) {
+        Long parentId = scope.parentId();
+        if (parentId == null || entries.isEmpty()) {
+            return;
+        }
+        Task parent = tasks.get(parentId);
+        Underline underline = underlines.get(parentId);
+        if (parent == null || underline == null) {
+            return;
+        }
+        double ancestorFactor = exitVisibility(parent);
+        double alpha = Math.max(0.0, Math.min(1.0,
+                progressFor(parentId) * ancestorFactor));
+        if (alpha <= 0.02) {
+            return;
+        }
+        double sourceX = (underline.x1() + underline.x2()) / 2.0;
+        for (TaskEntry entry : entries) {
+            if (entry.parentId() != parentId) {
+                continue;
+            }
+            Task target = tasks.get(entry.taskId());
+            Box targetBox = boxes.get(entry.taskId());
+            if (target == null || targetBox == null
+                    || !Objects.equals(target.getParentId(), parentId)) {
+                continue;
+            }
+            out.add(new ArrowSpec(
+                    sourceX, underline.y(),
+                    targetBox.x + targetBox.w / 2.0, targetBox.y,
+                    0.0, targetBox.w / 2.0,
+                    ArrowStyle.ENTRY, entryColor(), alpha,
+                    taskScale(entry.taskId()),
+                    parentId, entry.taskId(),
+                    false, false, entry.taskId(), parentId
+            ));
+        }
+    }
+
+    private static Color entryColor() {
+        return OmarchyTheme.mix(OmarchyTheme.THIN_ARROW, OmarchyTheme.ACCENT, 0.55f);
+    }
+
+    private double exitVisibility(Task task) {
+        double factor = 1.0;
+        Long parentId = task.getParentId();
+        Set<Long> seen = new HashSet<>();
+        while (parentId != null && seen.add(parentId)) {
+            factor *= Math.max(0.0, Math.min(1.0, progressFor(parentId)));
+            Task parent = tasks.get(parentId);
+            parentId = parent == null ? null : parent.getParentId();
+        }
+        return factor;
     }
 
     /**
@@ -1561,6 +1774,80 @@ public class GraphCanvas extends JPanel {
     }
 
     /**
+     * Разводит начала нескольких стрелок, выходящих из одной карточки (или из одной
+     * линии под заголовком родителя), с небольшим шагом. Так параллельные связи не
+     * сливаются в одну линию у источника.
+     */
+    private void spreadSourcePorts(List<ArrowSpec> list) {
+        Map<String, List<Integer>> bySource = new LinkedHashMap<>();
+        for (int i = 0; i < list.size(); i++) {
+            ArrowSpec arrow = list.get(i);
+            Long sourceId = arrow.sourceTaskId();
+            if (sourceId != null) {
+                String key = (arrow.style() == ArrowStyle.ENTRY ? "E:" : "D:") + sourceId;
+                bySource.computeIfAbsent(key, ignored -> new ArrayList<>()).add(i);
+            }
+        }
+        for (Map.Entry<String, List<Integer>> entry : bySource.entrySet()) {
+            List<Integer> indices = entry.getValue();
+            int count = indices.size();
+            if (count <= 1) {
+                continue;
+            }
+            ArrowSpec sample = list.get(indices.get(0));
+            Long sourceId = sample.sourceTaskId();
+            if (sourceId == null) {
+                continue;
+            }
+            indices.sort((left, right) -> {
+                ArrowSpec a = list.get(left);
+                ArrowSpec b = list.get(right);
+                int cmp = Double.compare(a.x2(), b.x2());
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Double.compare(a.y2(), b.y2());
+                if (cmp != 0) {
+                    return cmp;
+                }
+                return Long.compare(
+                        a.dependencyToId() == null ? 0L : a.dependencyToId(),
+                        b.dependencyToId() == null ? 0L : b.dependencyToId()
+                );
+            });
+            double centerX;
+            double availableWidth;
+            double scale = taskScale(sourceId);
+            if (sample.style() == ArrowStyle.ENTRY) {
+                Underline underline = underlines.get(sourceId);
+                if (underline == null) {
+                    continue;
+                }
+                centerX = (underline.x1() + underline.x2()) / 2.0;
+                availableWidth = Math.max(0.0, underline.x2() - underline.x1());
+            } else {
+                Box box = boxes.get(sourceId);
+                if (box == null) {
+                    continue;
+                }
+                centerX = box.x + box.w / 2.0;
+                availableWidth = Math.min(box.w, CARD_W * scale);
+            }
+            double spacing = ARROW_PORT_SPACING * scale;
+            double maxSpan = availableWidth * (sample.style() == ArrowStyle.ENTRY ? 0.72 : 0.62);
+            if (spacing * (count - 1) > maxSpan) {
+                spacing = maxSpan / (count - 1);
+            }
+            for (int k = 0; k < count; k++) {
+                double offset = (k - (count - 1) / 2.0) * spacing;
+                int index = indices.get(k);
+                ArrowSpec old = list.get(index);
+                list.set(index, old.withStart(centerX + offset));
+            }
+        }
+    }
+
+    /**
      * Разводит наконечники нескольких стрелок, входящих в одну карточку, по её верхней
      * грани. Иначе в сходящемся графе (несколько путей к одной задаче) стрелки полностью
      * накладываются друг на друга и выглядят как одна.
@@ -1602,9 +1889,8 @@ public class GraphCanvas extends JPanel {
                 );
             });
             double scale = taskScale(entry.getKey());
-            double gridStep = SNAP_GRID_X * scale;
-            double spacing = 2.0 * gridStep;
-            double maxSpan = box.w * 0.72;
+            double spacing = ARROW_PORT_SPACING * scale;
+            double maxSpan = box.w * 0.62;
             if (spacing * (count - 1) > maxSpan) {
                 spacing = maxSpan / (count - 1);
             }
@@ -1688,6 +1974,40 @@ public class GraphCanvas extends JPanel {
             }
         }
         return List.copyOf(result);
+    }
+
+    /** Экранные точки начала входных линий от заголовка родителя (для тестов). */
+    List<Point2D.Double> entryArrowStartsScreen(Long parentId, Long taskId) {
+        ensureLayout();
+        List<Point2D.Double> result = new ArrayList<>();
+        for (ArrowSpec arrow : arrows) {
+            if (arrow.style() == ArrowStyle.ENTRY
+                    && Objects.equals(parentId, arrow.dependencyFromId())
+                    && Objects.equals(taskId, arrow.dependencyToId())) {
+                result.add(new Point2D.Double(
+                        arrow.x1() * zoom + panX,
+                        arrow.y1() * zoom + panY
+                ));
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    /** Экранный маршрут стрелки конкретной логической зависимости (для тестов). */
+    List<Point2D.Double> dependencyArrowRouteScreen(Long fromId, Long toId) {
+        ensureLayout();
+        for (ArrowSpec arrow : arrows) {
+            if (Objects.equals(fromId, arrow.dependencyFromId())
+                    && Objects.equals(toId, arrow.dependencyToId())) {
+                List<Point2D.Double> route = routeArrow(arrow, screenUnit());
+                List<Point2D.Double> result = new ArrayList<>();
+                for (Point2D.Double point : route) {
+                    result.add(new Point2D.Double(point.x * zoom + panX, point.y * zoom + panY));
+                }
+                return List.copyOf(result);
+            }
+        }
+        return List.of();
     }
 
     /** Признак пунктирного/штрихпунктирного начертания стрелок зависимости (для тестов). */
@@ -1814,10 +2134,10 @@ public class GraphCanvas extends JPanel {
         }
         double offsetX = ((panX % spacing) + spacing) % spacing;
         double offsetY = ((panY % spacing) + spacing) % spacing;
-        g2.setColor(OmarchyTheme.alpha(OmarchyTheme.GRID, 150));
+        g2.setColor(OmarchyTheme.alpha(OmarchyTheme.GRID, 125));
         for (double x = offsetX; x < getWidth(); x += spacing) {
             for (double y = offsetY; y < getHeight(); y += spacing) {
-                g2.fill(new Rectangle2D.Double(x, y, 1.2, 1.2));
+                g2.fill(new Rectangle2D.Double(x, y, 1.0, 1.0));
             }
         }
     }
@@ -1825,17 +2145,15 @@ public class GraphCanvas extends JPanel {
     private void drawTreeStart(Graphics2D g2, TaskTree tree) {
         double x = tree.x() - START_W / 2.0;
         double y = tree.y();
-        RoundRectangle2D.Double shape = new RoundRectangle2D.Double(x, y, START_W, START_H, 12, 12);
+        RoundRectangle2D.Double shape = new RoundRectangle2D.Double(x, y, START_W, START_H, 14, 14);
         g2.setColor(OmarchyTheme.START_FILL);
         g2.fill(shape);
-        g2.setColor(OmarchyTheme.alpha(OmarchyTheme.START_GLOW, 55));
-        g2.fill(new RoundRectangle2D.Double(x + 5, y + 5, START_W - 10, START_H - 10, 9, 9));
-        g2.setColor(OmarchyTheme.START_GLOW);
-        g2.setStroke(new BasicStroke(1.6f));
+        g2.setColor(OmarchyTheme.alpha(OmarchyTheme.START_GLOW, 175));
+        g2.setStroke(new BasicStroke(1.3f));
         g2.draw(shape);
 
         String label = tree.main() ? TaskTree.MAIN_NAME : tree.name();
-        g2.setFont(OmarchyTheme.sans(Font.BOLD, 23));
+        g2.setFont(OmarchyTheme.sans(Font.BOLD, 19));
         FontMetrics metrics = g2.getFontMetrics();
         String fitted = OmarchyTheme.ellipsize(label, metrics, (int) START_W - 34);
         g2.setColor(OmarchyTheme.TEXT);
@@ -1890,14 +2208,26 @@ public class GraphCanvas extends JPanel {
         boolean hovered = isLinkHighlighted(task.getId());
         boolean blocked = blockedIds.contains(task.getId());
         boolean overdue = isOverdue(task, now);
+        boolean portActive = Objects.equals(task.getId(), hoveredPortTaskId)
+                || (Objects.equals(task.getId(), linkingFromId) && !linkingFromEntry);
 
-        Shape shape = new RoundRectangle2D.Double(x, y, CARD_W, CARD_H, 10, 10);
+        Shape shape = new RoundRectangle2D.Double(x, y, CARD_W, CARD_H, CARD_RADIUS, CARD_RADIUS);
         Color fill = taskFill(task, overdue);
         if (hovered) {
             fill = OmarchyTheme.mix(fill, OmarchyTheme.ACCENT, 0.16f);
         }
         card.setColor(OmarchyTheme.alpha(fill, (int) Math.round(255 * alpha)));
         card.fill(shape);
+        if (portActive) {
+            Shape oldClip = card.getClip();
+            card.clip(shape);
+            card.setColor(OmarchyTheme.alpha(
+                    OmarchyTheme.mix(fill, OmarchyTheme.ACCENT, 0.24f),
+                    (int) Math.round(255 * alpha)));
+            card.fill(new Rectangle2D.Double(x, y + CARD_H - BOTTOM_DRAG_ZONE,
+                    CARD_W, BOTTOM_DRAG_ZONE));
+            card.setClip(oldClip);
+        }
 
         Color border = selected || hovered ? OmarchyTheme.ACCENT
                 : blocked ? OmarchyTheme.RED : OmarchyTheme.BORDER;
@@ -2013,6 +2343,15 @@ public class GraphCanvas extends JPanel {
                         (int) Math.round(y + 42));
             }
         }
+
+        Color handleColor = portActive ? OmarchyTheme.ACCENT : OmarchyTheme.BORDER;
+        card.setColor(OmarchyTheme.alpha(handleColor, (int) Math.round((portActive ? 235 : 175) * alpha)));
+        card.setStroke(new BasicStroke(1.0f));
+        double footerLineY = y + CARD_H - 10.5;
+        card.draw(new Line2D.Double(x + 11.0, footerLineY, x + CARD_W - 11.0, footerLineY));
+        card.setStroke(new BasicStroke(2.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        double gripY = y + CARD_H - 5.5;
+        card.draw(new Line2D.Double(x + CARD_W / 2.0 - 8.0, gripY, x + CARD_W / 2.0 + 8.0, gripY));
         card.dispose();
     }
 
@@ -2026,6 +2365,9 @@ public class GraphCanvas extends JPanel {
         double y = 0.0;
         boolean selected = task.getId().equals(selectedTaskId);
         boolean highlighted = isLinkHighlighted(task.getId());
+        boolean entryActive = Objects.equals(task.getId(), hoveredEntryParentId)
+                || (Objects.equals(task.getId(), linkingFromId) && linkingFromEntry)
+                || (Objects.equals(task.getId(), retargetFromId) && retargetEntry);
         boolean blocked = blockedIds.contains(task.getId());
         String title = task.getName();
 
@@ -2034,17 +2376,26 @@ public class GraphCanvas extends JPanel {
         int maxWidth = (int) Math.max(80, Math.min(localWidth - 8.0, 620.0));
         String fitted = OmarchyTheme.ellipsize(title, titleMetrics, maxWidth);
         expanded.setColor(OmarchyTheme.alpha(
-                selected || highlighted ? OmarchyTheme.ACCENT : OmarchyTheme.TEXT,
+                selected || highlighted || entryActive ? OmarchyTheme.ACCENT : OmarchyTheme.TEXT,
                 (int) Math.round(255 * alpha)
         ));
         expanded.drawString(fitted,
                 (int) Math.round(anchorX - titleMetrics.stringWidth(fitted) / 2.0),
                 (int) Math.round(y + 17));
 
-        expanded.setColor(OmarchyTheme.alpha(blocked ? OmarchyTheme.RED : OmarchyTheme.BORDER_SOFT, (int) Math.round(170 * alpha)));
-        expanded.setStroke(new BasicStroke(1.0f));
+        Color underlineColor = blocked ? OmarchyTheme.RED
+                : entryActive ? OmarchyTheme.ACCENT
+                : OmarchyTheme.BORDER_SOFT;
+        expanded.setColor(OmarchyTheme.alpha(underlineColor, (int) Math.round((entryActive ? 255 : 185) * alpha)));
+        expanded.setStroke(new BasicStroke(entryActive ? 1.8f : 1.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
         double lineW = Math.min(maxWidth, titleMetrics.stringWidth(fitted) + 28.0);
-        expanded.draw(new Line2D.Double(anchorX - lineW / 2.0, y + 23, anchorX + lineW / 2.0, y + 23));
+        double lineY = y + 23.0;
+        expanded.draw(new Line2D.Double(anchorX - lineW / 2.0, lineY, anchorX + lineW / 2.0, lineY));
+        if (entryActive) {
+            expanded.setColor(OmarchyTheme.alpha(OmarchyTheme.ACCENT, (int) Math.round(255 * alpha)));
+            double dot = 2.6;
+            expanded.fill(new Ellipse2D.Double(anchorX - dot, lineY - dot, dot * 2.0, dot * 2.0));
+        }
 
         if (hasDescription(task)) {
             expanded.setFont(OmarchyTheme.sans(Font.PLAIN, 10));
@@ -2100,9 +2451,12 @@ public class GraphCanvas extends JPanel {
                     : arrow.color();
             Color color = OmarchyTheme.alpha(base, (int) Math.round(230 * drawAlpha));
             boolean thick = arrow.style() == ArrowStyle.THICK;
+            boolean entryArrow = arrow.style() == ArrowStyle.ENTRY;
             double extra = hovered && !retargeting ? 0.9 : 0.0;
-            float strokeWidth = (float) (((thick ? ARROW_THICK_PX : ARROW_THIN_PX) + extra) * unit);
-            double headSize = (thick ? ARROW_THICK_HEAD_PX : ARROW_THIN_HEAD_PX) * unit;
+            double baseWidth = thick ? ARROW_THICK_PX : entryArrow ? 1.65 : ARROW_THIN_PX;
+            float strokeWidth = (float) ((baseWidth + extra) * unit);
+            double baseHead = thick ? ARROW_THICK_HEAD_PX : entryArrow ? 8.5 : ARROW_THIN_HEAD_PX;
+            double headSize = baseHead * unit;
             List<Point2D.Double> points = routeArrow(arrow, unit);
             Path2D path = roundedPath(points, ARROW_CORNER_PX * unit);
             g2.setColor(color);
@@ -2130,6 +2484,10 @@ public class GraphCanvas extends JPanel {
             // Наконечник всегда сплошной: пунктир заканчивается строго у острия стрелки.
             drawArrowHead(g2, prev.x, prev.y, end.x, end.y, color, headSize, drawAlpha);
             if (hovered && !retargeting) {
+                RouteHandle routeHandle = routeMidpoint(points);
+                if (routeHandle != null) {
+                    drawRouteHandle(g2, routeHandle, base, unit);
+                }
                 drawArrowHandle(g2, end.x, end.y, base, unit);
             }
         }
@@ -2153,6 +2511,21 @@ public class GraphCanvas extends JPanel {
         double gridScale = arrow.gridScale() > 1e-9 ? arrow.gridScale() : 1.0;
         double gridX = SNAP_GRID_X * gridScale;
         double gridY = SNAP_GRID_Y * gridScale;
+        LinkKey key = routeKey(arrow);
+        List<Point2D.Double> manualOffsets = key == null ? null : manualArrowRoutes.get(key);
+        if (manualOffsets != null && !manualOffsets.isEmpty()) {
+            List<Point2D.Double> manualRaw = new ArrayList<>();
+            manualRaw.add(new Point2D.Double(x1, y1));
+            for (Point2D.Double offset : manualOffsets) {
+                manualRaw.add(new Point2D.Double(x1 + offset.x, y1 + offset.y));
+            }
+            manualRaw.add(new Point2D.Double(x2, y2));
+            List<Point2D.Double> manualRoute = simplifyPoints(
+                    orthogonalizeManualRoute(manualRaw, unit));
+            if (manualRoute.size() >= 2) {
+                return manualRoute;
+            }
+        }
         double pad = ARROW_OBSTACLE_PAD_PX * unit;
         List<Box> obstacles = obstacleBoxes(arrow, unit);
         List<Point2D.Double> raw = new ArrayList<>();
@@ -2167,12 +2540,7 @@ public class GraphCanvas extends JPanel {
             return detour != null ? detour : direct;
         }
         if (y2 >= y1 + 0.5 * unit) {
-            double stub = ARROW_STUB_PX * unit;
             double midY = (y1 + y2) / 2.0;
-            double snappedMid = snapCoordinate(midY, gridY);
-            if (snappedMid > y1 + stub && snappedMid < y2 - stub) {
-                midY = snappedMid;
-            }
             raw.add(new Point2D.Double(x1, midY));
             raw.add(new Point2D.Double(x2, midY));
             raw.add(new Point2D.Double(x2, y2));
@@ -2358,6 +2726,10 @@ public class GraphCanvas extends JPanel {
         java.util.LinkedHashSet<Double> entryValues = new java.util.LinkedHashSet<>();
         entryValues.add(baseEntry);
         for (Box box : spanObstacles) {
+            double aboveObstacle = floorToStep(box.y - pad, gridY);
+            if (aboveObstacle > y1 + 1e-6) {
+                exitValues.add(aboveObstacle);
+            }
             double before = ceilToStep(box.y + box.h + pad, gridY);
             if (before > firstExit + 1e-6) {
                 exitValues.add(before);
@@ -2366,16 +2738,31 @@ public class GraphCanvas extends JPanel {
             if (after < baseEntry - 1e-6) {
                 entryValues.add(after);
             }
+            double belowObstacle = ceilToStep(box.y + box.h + pad, gridY);
+            if (belowObstacle < baseEntry - 1e-6) {
+                entryValues.add(belowObstacle);
+            }
         }
         List<Double> exits = new ArrayList<>(exitValues);
         exits.sort(Double::compare);
         List<Double> entries = new ArrayList<>(entryValues);
         entries.sort((a, b) -> Double.compare(b, a));
 
+        java.util.LinkedHashSet<Double> laneValues = new java.util.LinkedHashSet<>();
+        laneValues.add(leftSide);
+        laneValues.add(rightSide);
+        laneValues.add(x1);
+        laneValues.add(x2);
+        laneValues.add(snapCoordinate((x1 + x2) / 2.0, gridX));
+        for (Box box : spanObstacles) {
+            laneValues.add(floorToStep(box.x - margin, gridX));
+            laneValues.add(ceilToStep(box.x + box.w + margin, gridX));
+        }
         boolean downward = y2 >= y1 + 0.5 * unit;
         List<Point2D.Double> best = null;
         double bestLength = Double.MAX_VALUE;
-        for (double sideX : new double[]{leftSide, rightSide}) {
+        double bendPenalty = ARROW_CORNER_PX * unit;
+        for (double sideX : laneValues) {
             for (double exitY : exits) {
                 if (!segmentClear(x1, y1, x1, exitY, obstacles, pad)) {
                     continue;
@@ -2411,7 +2798,8 @@ public class GraphCanvas extends JPanel {
                             + Math.abs(sideX - x1)
                             + Math.abs(entryY - exitY)
                             + Math.abs(x2 - sideX)
-                            + Math.abs(y2 - entryY);
+                            + Math.abs(y2 - entryY)
+                            + Math.max(0, simplified.size() - 2) * bendPenalty;
                     if (length < bestLength - 1e-6) {
                         bestLength = length;
                         best = simplified;
@@ -2420,6 +2808,124 @@ public class GraphCanvas extends JPanel {
             }
         }
         return best;
+    }
+
+    /**
+     * Сдвигает выбранный сегмент ортогонального маршрута перпендикулярно его
+     * направлению. Внутренние сегменты растягивают соседние, а крайние получают
+     * аккуратный dogleg-изгиб, чтобы линия оставалась прямоугольной.
+     */
+    private List<Point2D.Double> dragRouteSegment(
+            List<Point2D.Double> base,
+            int segmentIndex,
+            double dx,
+            double dy,
+            double gridScale
+    ) {
+        if (base.size() < 2) {
+            return base;
+        }
+        double gridX = SNAP_GRID_X * gridScale;
+        double gridY = SNAP_GRID_Y * gridScale;
+        int n = base.size();
+        int i = Math.max(0, Math.min(segmentIndex, n - 2));
+        Point2D.Double a = base.get(i);
+        Point2D.Double b = base.get(i + 1);
+        boolean horizontal = Math.abs(b.x - a.x) >= Math.abs(b.y - a.y);
+        List<Point2D.Double> out = new ArrayList<>(base);
+        if (horizontal) {
+            double rawY = a.y + dy;
+            double newY = magneticCoordinate(rawY, snapCoordinate(rawY, gridY), gridY);
+            if (i > 0 && i + 1 < n - 1) {
+                out.set(i, new Point2D.Double(a.x, newY));
+                out.set(i + 1, new Point2D.Double(b.x, newY));
+            } else if (i == 0) {
+                out.add(1, new Point2D.Double(a.x, newY));
+                Point2D.Double oldB = out.get(2);
+                out.set(2, new Point2D.Double(oldB.x, newY));
+            } else {
+                out.set(i, new Point2D.Double(a.x, newY));
+                out.add(i + 1, new Point2D.Double(b.x, newY));
+            }
+        } else {
+            double rawX = a.x + dx;
+            double newX = magneticCoordinate(rawX, snapCoordinate(rawX, gridX), gridX);
+            if (n == 2) {
+                double length = Math.abs(b.y - a.y);
+                double stub = Math.min(length * 0.3, 16.0 * Math.max(0.2, gridScale));
+                double sign = Math.signum(b.y - a.y);
+                if (sign == 0.0) {
+                    sign = 1.0;
+                }
+                out.clear();
+                out.add(a);
+                out.add(new Point2D.Double(a.x, a.y + sign * stub));
+                out.add(new Point2D.Double(newX, a.y + sign * stub));
+                out.add(new Point2D.Double(newX, b.y - sign * stub));
+                out.add(new Point2D.Double(b.x, b.y - sign * stub));
+                out.add(b);
+            } else if (i > 0 && i + 1 < n - 1) {
+                out.set(i, new Point2D.Double(newX, a.y));
+                out.set(i + 1, new Point2D.Double(newX, b.y));
+            } else if (i == 0) {
+                double length = Math.abs(b.y - a.y);
+                double stub = Math.min(length * 0.35, 14.0 * Math.max(0.2, gridScale));
+                double sign = Math.signum(b.y - a.y);
+                if (sign == 0.0) {
+                    sign = 1.0;
+                }
+                out.remove(1);
+                out.add(1, new Point2D.Double(a.x, a.y + sign * stub));
+                out.add(2, new Point2D.Double(newX, a.y + sign * stub));
+                out.add(3, new Point2D.Double(newX, b.y));
+            } else {
+                double length = Math.abs(b.y - a.y);
+                double stub = Math.min(length * 0.35, 14.0 * Math.max(0.2, gridScale));
+                double sign = Math.signum(b.y - a.y);
+                if (sign == 0.0) {
+                    sign = 1.0;
+                }
+                out.remove(n - 2);
+                int insertAt = out.size() - 1;
+                out.add(insertAt, new Point2D.Double(newX, a.y));
+                out.add(insertAt + 1, new Point2D.Double(newX, b.y - sign * stub));
+                out.add(insertAt + 2, new Point2D.Double(b.x, b.y - sign * stub));
+            }
+        }
+        return simplifyPoints(out);
+    }
+
+    private List<Point2D.Double> orthogonalizeManualRoute(List<Point2D.Double> raw, double unit) {
+        if (raw.size() < 2) {
+            return raw;
+        }
+        List<Point2D.Double> out = new ArrayList<>();
+        out.add(raw.get(0));
+        double eps = 1e-4;
+        for (int i = 1; i < raw.size() - 1; i++) {
+            Point2D.Double point = raw.get(i);
+            Point2D.Double last = out.get(out.size() - 1);
+            if (Math.abs(point.x - last.x) > eps && Math.abs(point.y - last.y) > eps) {
+                out.add(new Point2D.Double(point.x, last.y));
+            }
+            if (last.distance(point) > eps) {
+                out.add(point);
+            }
+        }
+        Point2D.Double last = out.get(out.size() - 1);
+        Point2D.Double end = raw.get(raw.size() - 1);
+        double stub = ARROW_STUB_PX * unit;
+        if (Math.abs(last.x - end.x) > eps) {
+            if (last.y > end.y - stub) {
+                double approachY = end.y - stub;
+                out.add(new Point2D.Double(last.x, approachY));
+                out.add(new Point2D.Double(end.x, approachY));
+            } else {
+                out.add(new Point2D.Double(end.x, last.y));
+            }
+        }
+        out.add(end);
+        return out;
     }
 
     private List<Point2D.Double> ensureDrawableRoute(List<Point2D.Double> raw) {
@@ -2522,6 +3028,54 @@ public class GraphCanvas extends JPanel {
         g2.fill(new Ellipse2D.Double(x - inner, y - inner, inner * 2.0, inner * 2.0));
     }
 
+    private static RouteHandle routeMidpoint(List<Point2D.Double> points) {
+        if (points.size() < 2) {
+            return null;
+        }
+        double total = 0.0;
+        for (int i = 0; i < points.size() - 1; i++) {
+            total += points.get(i).distance(points.get(i + 1));
+        }
+        if (total <= 1e-6) {
+            return null;
+        }
+        double half = total / 2.0;
+        double walked = 0.0;
+        for (int i = 0; i < points.size() - 1; i++) {
+            Point2D.Double a = points.get(i);
+            Point2D.Double b = points.get(i + 1);
+            double length = a.distance(b);
+            if (walked + length >= half && length > 1e-6) {
+                double t = (half - walked) / length;
+                double x = a.x + (b.x - a.x) * t;
+                double y = a.y + (b.y - a.y) * t;
+                return new RouteHandle(new Point2D.Double(x, y), Math.atan2(b.y - a.y, b.x - a.x));
+            }
+            walked += length;
+        }
+        Point2D.Double a = points.get(points.size() - 2);
+        Point2D.Double b = points.get(points.size() - 1);
+        return new RouteHandle(b, Math.atan2(b.y - a.y, b.x - a.x));
+    }
+
+    private void drawRouteHandle(Graphics2D g2, RouteHandle handle, Color color, double unit) {
+        AffineTransform old = g2.getTransform();
+        g2.translate(handle.point().x, handle.point().y);
+        g2.rotate(handle.angle());
+        double halfW = 7.0 * unit;
+        double halfH = 2.6 * unit;
+        g2.setColor(OmarchyTheme.alpha(OmarchyTheme.BG, 235));
+        g2.fillRoundRect((int) Math.round(-halfW), (int) Math.round(-halfH),
+                (int) Math.round(halfW * 2.0), (int) Math.round(halfH * 2.0),
+                (int) Math.round(5.0 * unit), (int) Math.round(5.0 * unit));
+        g2.setColor(OmarchyTheme.alpha(color, 255));
+        g2.setStroke(new BasicStroke((float) (1.3 * unit)));
+        g2.drawRoundRect((int) Math.round(-halfW), (int) Math.round(-halfH),
+                (int) Math.round(halfW * 2.0), (int) Math.round(halfH * 2.0),
+                (int) Math.round(5.0 * unit), (int) Math.round(5.0 * unit));
+        g2.setTransform(old);
+    }
+
     private void drawBottomArrows(Graphics2D g2) {
         if (bottomArrows.isEmpty() || getHeight() <= 0) {
             return;
@@ -2558,7 +3112,9 @@ public class GraphCanvas extends JPanel {
         }
         Point2D.Double target = mouseWorld;
         double toHalfWidth = 0.0;
-        if (hoveredLinkTargetId != null) {
+        if (linkingToBottom) {
+            target = new Point2D.Double(linkSourceWorld.x, toWorldY(getHeight() - 18.0));
+        } else if (hoveredLinkTargetId != null) {
             Box targetBox = boxes.get(hoveredLinkTargetId);
             if (targetBox != null) {
                 target = new Point2D.Double(targetBox.x + targetBox.w / 2.0, targetBox.y);
@@ -2566,12 +3122,15 @@ public class GraphCanvas extends JPanel {
             }
         }
         Box sourceBox = boxes.get(linkingFromId);
-        double fromHalfWidth = sourceBox == null ? 0.0 : sourceBox.w / 2.0;
+        double fromHalfWidth = sourceBox == null || linkingFromEntry ? 0.0 : sourceBox.w / 2.0;
         double gridScale = linkingScope == null ? 1.0 : scopeScale(linkingScope);
         ArrowSpec preview = new ArrowSpec(
                 linkSourceWorld.x, linkSourceWorld.y, target.x, target.y,
                 fromHalfWidth, toHalfWidth,
-                ArrowStyle.THIN, OmarchyTheme.BLUE, 1.0, gridScale, null, null, true, false, null
+                linkingFromEntry ? ArrowStyle.ENTRY : ArrowStyle.THIN,
+                linkingFromEntry ? entryColor() : OmarchyTheme.BLUE,
+                1.0, gridScale, null, null, true, false, null,
+                linkingFromId
         );
         drawDashedPreview(g2, preview);
     }
@@ -2593,7 +3152,8 @@ public class GraphCanvas extends JPanel {
                 retargetSourceWorld.x, retargetSourceWorld.y, target.x, target.y,
                 retargetFromHalfWidth, toHalfWidth,
                 retargetStyle, OmarchyTheme.BLUE, 1.0, retargetGridScale, null, null,
-                retargetDashed, retargetDashDot, null
+                retargetDashed, retargetDashDot, null,
+                retargetFromId
         );
         drawDashedPreview(g2, preview);
     }
@@ -2621,6 +3181,45 @@ public class GraphCanvas extends JPanel {
         Point2D.Double end = points.get(points.size() - 1);
         Point2D.Double prev = points.get(points.size() - 2);
         drawArrowHead(g2, prev.x, prev.y, end.x, end.y, color, 9.0 * unit, 1.0);
+    }
+
+    private LinkKey routeKey(ArrowSpec arrow) {
+        if (arrow.dependencyFromId() == null || arrow.dependencyToId() == null) {
+            return null;
+        }
+        long anchor = arrow.sourceTaskId() != null
+                ? arrow.sourceTaskId()
+                : arrow.dependencyFromId();
+        String kind = arrow.style() == ArrowStyle.ENTRY
+                ? ArrowRouteRepository.KIND_ENTRY
+                : ArrowRouteRepository.KIND_DEPENDENCY;
+        return new LinkKey(kind, anchor, arrow.dependencyFromId(), arrow.dependencyToId());
+    }
+
+    private void persistManualArrowRoute(LinkKey key, List<Point2D.Double> offsets) {
+        if (key == null || !(layoutRepository instanceof ArrowRouteRepository routeRepository)) {
+            return;
+        }
+        List<ArrowRoutePoint> points = offsets.stream()
+                .map(point -> new ArrowRoutePoint(point.x, point.y))
+                .toList();
+        try {
+            routeRepository.replaceArrowRoute(
+                    key.kind(), key.anchorTaskId(), key.fromTaskId(), key.toTaskId(), points);
+        } catch (DataAccessException e) {
+            log.error("Не удалось сохранить ручной маршрут стрелки {} -> {}",
+                    key.fromTaskId(), key.toTaskId(), e);
+            showError("Ошибка сохранения стрелки: " + e.getMessage());
+        }
+    }
+
+    private void clearRouteDragState() {
+        draggingRouteKey = null;
+        draggingRouteBasePoints = null;
+        draggingRouteSegment = -1;
+        draggingRouteStartWorld = null;
+        draggingRouteGridScale = 1.0;
+        draggingRouteMoved = false;
     }
 
     private void drawZoomBadge(Graphics2D g2) {
@@ -2658,7 +3257,7 @@ public class GraphCanvas extends JPanel {
         if (hit.kind() == HitKind.NONE) {
             ArrowHit arrowHit = findArrowAt(world.x, world.y, false);
             if (arrowHit != null) {
-                startArrowRetarget(arrowHit, world);
+                startArrowRouteDrag(arrowHit, world);
                 return;
             }
         }
@@ -2671,8 +3270,26 @@ public class GraphCanvas extends JPanel {
                 linkingFromId = hit.taskId();
                 linkingScope = hit.scope();
                 hoveredLinkTargetId = null;
+                linkingToBottom = false;
+                linkingFromEntry = false;
                 linkSourceWorld = portWorld(source, boxes.get(source.getId()));
                 mouseWorld = world;
+                repaint();
+            }
+            case ENTRY_HANDLE -> {
+                Underline underline = underlines.get(hit.taskId());
+                if (underline == null) {
+                    return;
+                }
+                linkingFromId = hit.taskId();
+                linkingScope = ScopeKey.child(hit.taskId());
+                linkingFromEntry = true;
+                linkingToBottom = false;
+                hoveredLinkTargetId = null;
+                linkSourceWorld = new Point2D.Double(
+                        (underline.x1() + underline.x2()) / 2.0, underline.y());
+                mouseWorld = world;
+                setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
                 repaint();
             }
             case TASK -> {
@@ -2721,6 +3338,30 @@ public class GraphCanvas extends JPanel {
         draggingTaskMoved = false;
         dragStartWorld = world;
         dragStartLocal = new Point2D.Double(box.x - origin.x, box.y - origin.y);
+        dragVisualLocal = dragStartLocal;
+    }
+
+    private void startArrowRouteDrag(ArrowHit hit, Point2D.Double world) {
+        ArrowSpec arrow = hit.arrow();
+        LinkKey key = routeKey(arrow);
+        if (key == null) {
+            return;
+        }
+        ensureLayout();
+        List<Point2D.Double> points = routeArrow(arrow, screenUnit());
+        if (points.size() < 2) {
+            return;
+        }
+        draggingRouteKey = key;
+        draggingRouteBasePoints = List.copyOf(points);
+        draggingRouteSegment = Math.max(0, Math.min(hit.segmentIndex(), points.size() - 2));
+        draggingRouteStartWorld = new Point2D.Double(world.x, world.y);
+        draggingRouteGridScale = arrow.gridScale() > 1e-9 ? arrow.gridScale() : 1.0;
+        draggingRouteMoved = false;
+        mouseWorld = world;
+        setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
+        onStatus.accept("Потяните линию, чтобы изменить изгиб стрелки; наконечник — сменить цель");
+        repaint();
     }
 
     private void startArrowRetarget(ArrowHit hit, Point2D.Double world) {
@@ -2730,7 +3371,10 @@ public class GraphCanvas extends JPanel {
         }
         retargetFromId = arrow.dependencyFromId();
         retargetOldToId = arrow.dependencyToId();
-        retargetScope = scopeByTask.get(retargetFromId);
+        retargetEntry = arrow.style() == ArrowStyle.ENTRY;
+        retargetScope = retargetEntry
+                ? ScopeKey.child(retargetFromId)
+                : scopeByTask.get(retargetFromId);
         retargetSourceWorld = new Point2D.Double(arrow.x1(), arrow.y1());
         retargetFromHalfWidth = arrow.fromHalfWidth();
         retargetGridScale = arrow.gridScale() > 1e-9 ? arrow.gridScale() : 1.0;
@@ -2751,6 +3395,7 @@ public class GraphCanvas extends JPanel {
         retargetScope = null;
         retargetSourceWorld = null;
         retargetTargetId = null;
+        retargetEntry = false;
         mouseWorld = null;
     }
 
@@ -2798,13 +3443,42 @@ public class GraphCanvas extends JPanel {
         Point2D.Double world = toWorld(e.getPoint());
         if (linkingFromId != null) {
             mouseWorld = world;
-            hoveredLinkTargetId = findLinkTarget(world, linkingFromId, linkingScope);
+            Long targetId = findLinkTarget(world, linkingFromId, linkingScope);
+            linkingToBottom = !linkingFromEntry && targetId == null && isExitDropScreenY(e.getY());
+            hoveredLinkTargetId = linkingToBottom ? null : targetId;
             repaint();
             return;
         }
         if (retargetFromId != null) {
             mouseWorld = world;
             retargetTargetId = findLinkTarget(world, retargetFromId, retargetScope);
+            repaint();
+            return;
+        }
+        if (draggingRouteKey != null && draggingRouteBasePoints != null
+                && draggingRouteStartWorld != null) {
+            double dx = world.x - draggingRouteStartWorld.x;
+            double dy = world.y - draggingRouteStartWorld.y;
+            if (!draggingRouteMoved
+                    && Math.hypot(dx, dy) * zoom < DRAG_THRESHOLD_PX) {
+                return;
+            }
+            draggingRouteMoved = true;
+            mouseWorld = world;
+            List<Point2D.Double> updated = dragRouteSegment(
+                    draggingRouteBasePoints,
+                    draggingRouteSegment,
+                    dx,
+                    dy,
+                    draggingRouteGridScale
+            );
+            Point2D.Double start = updated.get(0);
+            List<Point2D.Double> offsets = new ArrayList<>();
+            for (int i = 1; i < updated.size() - 1; i++) {
+                Point2D.Double point = updated.get(i);
+                offsets.add(new Point2D.Double(point.x - start.x, point.y - start.y));
+            }
+            manualArrowRoutes.put(draggingRouteKey, List.copyOf(offsets));
             repaint();
             return;
         }
@@ -2821,21 +3495,29 @@ public class GraphCanvas extends JPanel {
                     snapCoordinate(dragStartLocal.x + dx, SNAP_GRID_X * scale),
                     snapCoordinate(dragStartLocal.y + dy, SNAP_GRID_Y * scale)
             );
+            double rawX = dragStartLocal.x + dx;
+            double rawY = dragStartLocal.y + dy;
+            dragVisualLocal = new Point2D.Double(
+                    magneticCoordinate(rawX, next.x, SNAP_GRID_X * scale),
+                    magneticCoordinate(rawY, next.y, SNAP_GRID_Y * scale)
+            );
             Point2D.Double current = manualPositions.get(draggingTaskId);
             if (current == null || current.distance(next) > 1e-6) {
                 manualPositions.put(draggingTaskId, next);
-                layoutPass();
-                repaint();
             }
+            layoutPass();
+            repaint();
             return;
         }
         if (draggingTreeId != null && dragStartWorld != null && dragStartTreePosition != null) {
             TaskTree tree = trees.get(draggingTreeId);
             if (tree != null) {
-                double nextX = snapCoordinate(
-                        dragStartTreePosition.x + (world.x - dragStartWorld.x), SNAP_GRID_X);
-                double nextY = snapCoordinate(
-                        dragStartTreePosition.y + (world.y - dragStartWorld.y), SNAP_GRID_Y);
+                double rawX = dragStartTreePosition.x + (world.x - dragStartWorld.x);
+                double rawY = dragStartTreePosition.y + (world.y - dragStartWorld.y);
+                double nextX = magneticCoordinate(rawX, snapCoordinate(rawX, SNAP_GRID_X),
+                        SNAP_GRID_X);
+                double nextY = magneticCoordinate(rawY, snapCoordinate(rawY, SNAP_GRID_Y),
+                        SNAP_GRID_Y);
                 if (Math.abs(tree.x() - nextX) > 1e-9 || Math.abs(tree.y() - nextY) > 1e-9) {
                     trees.put(tree.id(), tree.withPosition(nextX, nextY));
                     draggingMoved = true;
@@ -2856,18 +3538,70 @@ public class GraphCanvas extends JPanel {
 
     private void handleMouseReleased(MouseEvent e) {
         Point2D.Double world = toWorld(e.getPoint());
+        if (draggingRouteKey != null) {
+            LinkKey key = draggingRouteKey;
+            boolean moved = draggingRouteMoved;
+            clearRouteDragState();
+            setCursor(Cursor.getDefaultCursor());
+            if (moved) {
+                List<Point2D.Double> offsets = manualArrowRoutes.getOrDefault(key, List.of());
+                persistManualArrowRoute(key, offsets);
+                onStatus.accept("Маршрут стрелки изменён вручную");
+            }
+            repaint();
+            return;
+        }
         if (linkingFromId != null) {
             long fromId = linkingFromId;
             ScopeKey sourceScope = linkingScope;
+            boolean fromEntry = linkingFromEntry;
             linkingFromId = null;
             linkingScope = null;
             linkSourceWorld = null;
             mouseWorld = null;
             hoveredLinkTargetId = null;
+            linkingToBottom = false;
+            linkingFromEntry = false;
+            setCursor(Cursor.getDefaultCursor());
             Hit hit = hitTest(world.x, world.y);
             Long targetId = linkTargetId(hit);
+            if (!fromEntry && targetId == null && isExitDropScreenY(e.getY())) {
+                try {
+                    if (taskService.findExitTaskIds().contains(fromId)) {
+                        onStatus.accept("Стрелка выхода из подгруппы уже существует");
+                    } else {
+                        taskService.addExit(fromId);
+                        onStatus.accept("Стрелка выхода из подгруппы добавлена: " + taskName(fromId));
+                        onDataChanged.run();
+                    }
+                } catch (ValidationException ex) {
+                    showError(ex.getMessage());
+                } catch (DataAccessException ex) {
+                    log.error("Не удалось добавить стрелку выхода от задачи {}", fromId, ex);
+                    showError("Ошибка сохранения: " + ex.getMessage());
+                }
+                repaint();
+                return;
+            }
             if (targetId != null) {
-                if (targetId == fromId) {
+                if (fromEntry) {
+                    Task targetTask = tasks.get(targetId);
+                    if (targetTask == null || !Objects.equals(targetTask.getParentId(), fromId)) {
+                        onStatus.accept("Входная линия строится только к прямой подзадаче");
+                    } else {
+                        try {
+                            taskService.addEntry(fromId, targetId);
+                            onStatus.accept("Входная линия добавлена: "
+                                    + taskName(fromId) + " → " + taskName(targetId));
+                            onDataChanged.run();
+                        } catch (ValidationException ex) {
+                            onStatus.accept(ex.getMessage());
+                        } catch (DataAccessException ex) {
+                            log.error("Не удалось добавить входную линию {} -> {}", fromId, targetId, ex);
+                            showError("Ошибка сохранения: " + ex.getMessage());
+                        }
+                    }
+                } else if (targetId == fromId) {
                     onStatus.accept("Задачу нельзя связать саму с собой");
                 } else if (!Objects.equals(sourceScope, hit.scope())) {
                     onStatus.accept("Связи между подзадачами прокладываются внутри одной области задач");
@@ -2898,6 +3632,7 @@ public class GraphCanvas extends JPanel {
             long fromId = retargetFromId;
             long oldToId = retargetOldToId;
             ScopeKey sourceScope = retargetScope;
+            boolean entryLink = retargetEntry;
             clearRetargetState();
             setCursor(Cursor.getDefaultCursor());
             Hit hit = hitTest(world.x, world.y);
@@ -2908,6 +3643,24 @@ public class GraphCanvas extends JPanel {
             }
             if (targetId == fromId) {
                 onStatus.accept("Задачу нельзя связать саму с собой");
+            } else if (entryLink) {
+                Task targetTask = tasks.get(targetId);
+                if (targetTask == null || !Objects.equals(targetTask.getParentId(), fromId)) {
+                    onStatus.accept("Входная линия строится только к прямой подзадаче");
+                } else if (targetId.longValue() != oldToId) {
+                    try {
+                        taskService.changeEntryTarget(fromId, oldToId, targetId);
+                        onStatus.accept("Цель входной линии изменена: "
+                                + taskName(fromId) + " → " + taskName(targetId));
+                        onDataChanged.run();
+                    } catch (ValidationException ex) {
+                        onStatus.accept(ex.getMessage());
+                    } catch (DataAccessException ex) {
+                        log.error("Не удалось изменить цель входной линии {} ({} -> {})",
+                                fromId, oldToId, targetId, ex);
+                        showError("Ошибка сохранения: " + ex.getMessage());
+                    }
+                }
             } else if (!Objects.equals(sourceScope, hit.scope())) {
                 onStatus.accept("Связи между подзадачами прокладываются внутри одной области задач");
             } else if (targetId.longValue() != oldToId) {
@@ -2935,11 +3688,14 @@ public class GraphCanvas extends JPanel {
             draggingTaskMoved = false;
             dragStartLocal = null;
             dragStartWorld = null;
+            dragVisualLocal = null;
             if (moved) {
                 dragJustMoved = true;
                 persistManualPosition(taskId);
                 rebuildLayout();
                 setCursor(Cursor.getDefaultCursor());
+            } else {
+                layoutPass();
             }
             repaint();
             return;
@@ -2952,14 +3708,21 @@ public class GraphCanvas extends JPanel {
             dragStartWorld = null;
             dragStartTreePosition = null;
             TaskTree tree = trees.get(treeId);
-            if (moved && tree != null && taskService.supportsTrees()) {
-                try {
-                    taskService.moveTree(treeId, tree.x(), tree.y());
-                } catch (ValidationException ex) {
-                    showError(ex.getMessage());
-                } catch (DataAccessException ex) {
-                    log.error("Не удалось сохранить положение дерева {}", treeId, ex);
-                    showError("Ошибка сохранения: " + ex.getMessage());
+            if (moved && tree != null) {
+                double snappedX = snapCoordinate(tree.x(), SNAP_GRID_X);
+                double snappedY = snapCoordinate(tree.y(), SNAP_GRID_Y);
+                TaskTree snapped = tree.withPosition(snappedX, snappedY);
+                trees.put(treeId, snapped);
+                rebuildLayout();
+                if (taskService.supportsTrees()) {
+                    try {
+                        taskService.moveTree(treeId, snappedX, snappedY);
+                    } catch (ValidationException ex) {
+                        showError(ex.getMessage());
+                    } catch (DataAccessException ex) {
+                        log.error("Не удалось сохранить положение дерева {}", treeId, ex);
+                        showError("Ошибка сохранения: " + ex.getMessage());
+                    }
                 }
             }
             repaint();
@@ -2993,6 +3756,11 @@ public class GraphCanvas extends JPanel {
                     onEditTask.accept(hit.taskId());
                 }
             }
+            case ENTRY_HANDLE -> {
+                if (hit.taskId() != null) {
+                    onEditTask.accept(hit.taskId());
+                }
+            }
             case EMPTY_INNER -> {
                 Point2D.Double origin = childOrigins.get(hit.taskId());
                 double ox = origin == null ? 0 : origin.x;
@@ -3008,13 +3776,22 @@ public class GraphCanvas extends JPanel {
                 }
             }
             case NONE -> {
-                TaskTree tree = nearestTree(world.x, world.y);
-                if (tree != null) {
-                    onCreateAt.createRoot(
-                            tree.id(),
-                            Math.max(MIN_LOCAL, world.x - tree.x() + CARD_W / 2.0),
-                            Math.max(MIN_LOCAL, world.y - tree.y() - START_H)
-                    );
+                Long parentId = creationParentId();
+                if (parentId != null) {
+                    Point2D.Double origin = childOrigins.get(parentId);
+                    double ox = origin == null ? 0 : origin.x;
+                    double oy = origin == null ? 0 : origin.y;
+                    onCreateAt.create(parentId, Math.max(MIN_LOCAL, world.x - ox + 24.0),
+                            Math.max(MIN_LOCAL, world.y - oy));
+                } else {
+                    TaskTree tree = nearestTree(world.x, world.y);
+                    if (tree != null) {
+                        onCreateAt.createRoot(
+                                tree.id(),
+                                Math.max(MIN_LOCAL, world.x - tree.x() + CARD_W / 2.0),
+                                Math.max(MIN_LOCAL, world.y - tree.y() - START_H)
+                        );
+                    }
                 }
             }
             default -> {
@@ -3048,6 +3825,17 @@ public class GraphCanvas extends JPanel {
             hoveredTaskId = nextHovered;
             changed = true;
         }
+        Long nextPort = arrowHit == null && hit.kind() == HitKind.OUT_PORT ? hit.taskId() : null;
+        if (!Objects.equals(nextPort, hoveredPortTaskId)) {
+            hoveredPortTaskId = nextPort;
+            changed = true;
+        }
+        Long nextEntryParent = arrowHit == null && hit.kind() == HitKind.ENTRY_HANDLE
+                ? hit.taskId() : null;
+        if (!Objects.equals(nextEntryParent, hoveredEntryParentId)) {
+            hoveredEntryParentId = nextEntryParent;
+            changed = true;
+        }
         if (changed) {
             repaint();
         }
@@ -3058,13 +3846,17 @@ public class GraphCanvas extends JPanel {
             cursor = switch (hit.kind()) {
                 case TASK -> Cursor.MOVE_CURSOR;
                 case TREE_START, EMPTY_INNER, COMPLETE_TOGGLE -> Cursor.HAND_CURSOR;
-                case OUT_PORT -> Cursor.CROSSHAIR_CURSOR;
+                case OUT_PORT, ENTRY_HANDLE -> Cursor.CROSSHAIR_CURSOR;
                 default -> Cursor.DEFAULT_CURSOR;
             };
         }
         if (getCursor().getType() != cursor) {
             setCursor(Cursor.getPredefinedCursor(cursor));
         }
+    }
+
+    private boolean isExitDropScreenY(double screenY) {
+        return getHeight() > 0 && screenY >= getHeight() - EXIT_DROP_ZONE_PX;
     }
 
     private void handleMouseWheel(MouseWheelEvent e) {
@@ -3110,7 +3902,9 @@ public class GraphCanvas extends JPanel {
         if (hit == null || hit.taskId() == null) {
             return null;
         }
-        if (hit.kind() == HitKind.TASK || hit.kind() == HitKind.EMPTY_INNER) {
+        if (hit.kind() == HitKind.TASK
+                || hit.kind() == HitKind.EMPTY_INNER
+                || hit.kind() == HitKind.ENTRY_HANDLE) {
             return hit.taskId();
         }
         return null;
@@ -3150,7 +3944,7 @@ public class GraphCanvas extends JPanel {
             double endpointRadius = ARROW_ENDPOINT_HIT_PX * unit;
             if (endpointOnly) {
                 if (endDist <= endpointRadius && endDist < bestScore) {
-                    best = new ArrowHit(arrow, end, endDist, true);
+                    best = new ArrowHit(arrow, end, endDist, true, points.size() - 2);
                     bestScore = endDist;
                 }
                 continue;
@@ -3158,23 +3952,27 @@ public class GraphCanvas extends JPanel {
             double lineRadius = (arrow.style() == ArrowStyle.THICK
                     ? ARROW_LINE_HIT_PX + 1.5
                     : ARROW_LINE_HIT_PX) * unit;
-            double lineDist = distanceToPolyline(points, worldX, worldY);
+            ClosestSegment closest = closestOnPolyline(points, worldX, worldY);
             if (endDist <= endpointRadius) {
                 double score = endDist * 0.75;
                 if (score < bestScore) {
-                    best = new ArrowHit(arrow, end, endDist, true);
+                    best = new ArrowHit(arrow, end, endDist, true, points.size() - 2);
                     bestScore = score;
                 }
-            } else if (lineDist <= lineRadius && lineDist < bestScore) {
-                best = new ArrowHit(arrow, end, lineDist, false);
-                bestScore = lineDist;
+            } else if (closest.distance() <= lineRadius && closest.distance() < bestScore) {
+                best = new ArrowHit(arrow, end, closest.distance(), false, closest.index());
+                bestScore = closest.distance();
             }
         }
         return best;
     }
 
-    private static double distanceToPolyline(List<Point2D.Double> points, double x, double y) {
+    private static ClosestSegment closestOnPolyline(
+            List<Point2D.Double> points, double x, double y) {
         double best = Double.MAX_VALUE;
+        int bestIndex = 0;
+        double bestX = x;
+        double bestY = y;
         for (int i = 0; i < points.size() - 1; i++) {
             Point2D.Double a = points.get(i);
             Point2D.Double b = points.get(i + 1);
@@ -3190,9 +3988,15 @@ public class GraphCanvas extends JPanel {
             }
             double px = a.x + t * dx;
             double py = a.y + t * dy;
-            best = Math.min(best, Math.hypot(x - px, y - py));
+            double distance = Math.hypot(x - px, y - py);
+            if (distance < best) {
+                best = distance;
+                bestIndex = i;
+                bestX = px;
+                bestY = py;
+            }
         }
-        return best;
+        return new ClosestSegment(best, bestIndex, bestX, bestY);
     }
 
     private Hit hitTest(double worldX, double worldY) {
@@ -3221,10 +4025,19 @@ public class GraphCanvas extends JPanel {
                 continue;
             }
             double p = progressFor(task.getId());
-            Point2D.Double port = portWorld(task, box);
-            double portRadius = PORT_HIT_RADIUS * taskScale(task.getId());
-            if (Point2D.distance(worldX, worldY, port.x, port.y) <= portRadius) {
+            double scale = taskScale(task.getId());
+            if (p < 0.35 && hitsOutPort(task.getId(), box, worldX, worldY)) {
                 return new Hit(HitKind.OUT_PORT, task.getId(), null, scope);
+            }
+            if (hasChildren(task.getId()) && p > 0.35) {
+                Underline underline = underlines.get(task.getId());
+                if (underline != null
+                        && worldX >= underline.x1() - 11.0 * scale
+                        && worldX <= underline.x2() + 11.0 * scale
+                        && worldY >= box.y - 1.0 * scale
+                        && worldY <= underline.y() + 9.0 * scale) {
+                    return new Hit(HitKind.ENTRY_HANDLE, task.getId(), null, scope);
+                }
             }
             if (hasChildren(task.getId()) && p > 0.15) {
                 Hit childHit = hitScope(ScopeKey.child(task.getId()), worldX, worldY);
@@ -3247,6 +4060,22 @@ public class GraphCanvas extends JPanel {
 
     private static boolean inside(Box box, double x, double y) {
         return x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h;
+    }
+
+    private boolean hitsOutPort(long taskId, Box box, double worldX, double worldY) {
+        double scale = taskScale(taskId);
+        double cardLeft = box.x + (box.w - CARD_W * scale) / 2.0;
+        double localX = (worldX - cardLeft) / scale;
+        double localY = (worldY - box.y) / scale;
+        boolean bottomZone = localX >= 0.0 && localX <= CARD_W
+                && localY >= CARD_H - BOTTOM_DRAG_ZONE && localY <= CARD_H + 6.0;
+        if (bottomZone) {
+            return true;
+        }
+        double portWorldX = box.x + box.w / 2.0;
+        double portWorldY = box.y + box.h;
+        return Point2D.distance(worldX, worldY, portWorldX, portWorldY)
+                <= PORT_HIT_RADIUS * scale;
     }
 
     private boolean hitsCheckbox(long taskId, Box box, double worldX, double worldY) {

@@ -9,6 +9,10 @@ import app.model.TaskStatus;
 import app.model.TaskTag;
 import app.model.TaskTree;
 import app.repository.DependencyRepository;
+import app.repository.EntryRepository;
+import app.repository.ExitRepository;
+import app.repository.JdbcExitRepository;
+import app.repository.JdbcEntryRepository;
 import app.repository.JdbcDependencyRepository;
 import app.repository.JdbcLayoutRepository;
 import app.repository.JdbcTaskRepository;
@@ -53,11 +57,15 @@ public final class DemoLifeSeeder {
         DependencyRepository dependencyRepository = new JdbcDependencyRepository(dataSource);
         LayoutRepository layoutRepository = new JdbcLayoutRepository(dataSource);
         TreeRepository treeRepository = new JdbcTreeRepository(dataSource);
+        ExitRepository exitRepository = new JdbcExitRepository(dataSource);
+        EntryRepository entryRepository = new JdbcEntryRepository(dataSource);
         TaskService taskService = new TaskService(
                 taskRepository,
                 dependencyRepository,
                 layoutRepository,
                 treeRepository,
+                exitRepository,
+                entryRepository,
                 new JdbcTransaction(dataSource)
         );
         GraphService graphService = new GraphService(taskRepository, dependencyRepository);
@@ -95,7 +103,8 @@ public final class DemoLifeSeeder {
             System.out.printf("  «%s» (id=%d): задач %d, DONE %d, IN_PROGRESS %d, CANCELLED %d%n",
                     tree.name(), tree.id(), tasks.size(), done, inProgress, cancelled);
         }
-        System.out.println("Зависимостей всего: " + taskService.findAllDependencies().size()
+        System.out.println("Зависимостей: " + taskService.findAllDependencies().size()
+                + ", входных линий: " + taskService.findAllEntries().size()
                 + ", готовых задач: " + graphService.getReadyTasks().size()
                 + ", заблокированных: " + graphService.getBlockedTasks().size());
     }
@@ -137,6 +146,10 @@ public final class DemoLifeSeeder {
 
         private void status(Task task, TaskStatus status) {
             service.changeStatus(task.getId(), status);
+        }
+
+        private void entry(Task parent, Task child) {
+            service.addEntry(parent.getId(), child.getId());
         }
 
         private TaskTree seedLifeTree() {
@@ -334,6 +347,32 @@ public final class DemoLifeSeeder {
             required(booking, backpack);
             required(weekend, video);
 
+            // Входные линии от заголовков родителей к их прямым подзадачам.
+            // Они визуальные и не участвуют в блокировках.
+            entry(work, vacationApproval);
+            entry(work, atlas);
+            entry(work, onboarding);
+            entry(atlas, prototype);
+            entry(atlas, demo);
+            entry(prototype, scenarios);
+            entry(prototype, prototypeApproval);
+            entry(home, groceries);
+            entry(home, dinner);
+            entry(groceries, shop);
+            entry(groceries, unpack);
+            entry(health, morning);
+            entry(health, english);
+            entry(morning, exercise);
+            entry(morning, dayPlan);
+            entry(english, lesson3);
+            entry(leisure, weekend);
+            entry(leisure, video);
+            entry(weekend, booking);
+
+            // Явная стрелка выхода из подгруппы: когда вводная встреча выполнена,
+            // линия подзадач «Онбординг новичка» завершается и родитель становится DONE.
+            service.addExit(intro.getId());
+
             // ---------------- статусы: сначала листья, затем родители ----------------
             status(vacationApproval, TaskStatus.DONE);
             status(requirements, TaskStatus.DONE);
@@ -405,6 +444,11 @@ public final class DemoLifeSeeder {
             alternative(hotel, confirm);
             alternative(apartment, confirm);
             optional(tickets, insurance);
+            // Входные линии от заголовка «Собрать чемодан» к его подзадачам.
+            entry(suitcase, documents);
+            entry(suitcase, clothes);
+            entry(suitcase, firstAid);
+
             // Подзадачи чемодана без зависимостей: можно отмечать в любом порядке.
 
             status(dates, TaskStatus.DONE);
@@ -447,6 +491,13 @@ public final class DemoLifeSeeder {
             Task portfolio = root("Собрать портфолио",
                     "Необязательная связь с изучением Java: доступно сразу.",
                     STUDY, 6, now.plusDays(28), tree);
+
+            // Входные линии от заголовков к подзадачам вложенной ветки Java.
+            entry(java, syntax);
+            entry(java, oop);
+            entry(java, practice);
+            entry(syntax, variables);
+            entry(syntax, loops);
 
             required(variables, loops);
             required(classes, inheritance);

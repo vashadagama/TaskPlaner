@@ -9,6 +9,10 @@ import app.model.TaskStatus;
 import app.model.TaskTag;
 import app.model.TaskTree;
 import app.repository.DependencyRepository;
+import app.repository.EntryRepository;
+import app.repository.ExitRepository;
+import app.repository.JdbcEntryRepository;
+import app.repository.JdbcExitRepository;
 import app.repository.JdbcDependencyRepository;
 import app.repository.JdbcLayoutRepository;
 import app.repository.JdbcTaskRepository;
@@ -23,8 +27,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.sqlite.SQLiteDataSource;
 
 import javax.swing.JButton;
+import javax.swing.JComboBox;
 import javax.swing.JComponent;
 import javax.swing.JLabel;
+import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
 import java.awt.Color;
 import java.awt.Component;
@@ -69,11 +75,15 @@ class UiComponentsSmokeTest {
         DependencyRepository dependencyRepository = new JdbcDependencyRepository(dataSource);
         LayoutRepository layoutRepository = new JdbcLayoutRepository(dataSource);
         TreeRepository treeRepository = new JdbcTreeRepository(dataSource);
+        ExitRepository exitRepository = new JdbcExitRepository(dataSource);
+        EntryRepository entryRepository = new JdbcEntryRepository(dataSource);
         TaskService taskService = new TaskService(
                 taskRepository,
                 dependencyRepository,
                 layoutRepository,
                 treeRepository,
+                exitRepository,
+                entryRepository,
                 new JdbcTransaction(dataSource)
         );
         GraphService graphService = new GraphService(taskRepository, dependencyRepository);
@@ -142,10 +152,12 @@ class UiComponentsSmokeTest {
             assertTrue(extraStart.getX() > mainStart.getX());
             assertNotNull(canvas.taskScreenBounds(extraTask.getId()));
 
-            // На масштабе 1 подзадачи свёрнуты; толстые стрелки идут от «НАЧАЛА» и к терминальным задачам.
+            // На масштабе 1 подзадачи свёрнуты; автоматических стрелок от «НАЧАЛА» и вниз нет,
+            // остаются только явные зависимости (a → b).
             assertFalse(canvas.isExpanded(a.getId()));
             assertFalse(canvas.isExpanded(c.getId()));
-            assertTrue(canvas.lastCompletionArrowStarts().size() >= 2);
+            assertTrue(canvas.lastCompletionArrowStarts().size() >= 1);
+            assertTrue(canvas.bottomArrowColors().isEmpty());
             Rectangle2D aBounds = canvas.taskScreenBounds(a.getId());
             Rectangle2D bBounds = canvas.taskScreenBounds(b.getId());
             assertTrue(aBounds.getY() < bBounds.getY());
@@ -483,6 +495,129 @@ class UiComponentsSmokeTest {
         assertTrue(Math.abs(afterReloadRef.get().getCenterX() - afterDragRef.get().getCenterX()) < 0.5);
         assertTrue(Math.abs(afterReloadRef.get().getCenterY() - afterDragRef.get().getCenterY()) < 0.5);
         assertTrue(layoutRepository.findAllManualPositions().isEmpty());
+    }
+
+    @Test
+    void outgoingArrowsFromOneTaskUseDistinctStartPorts() throws Exception {
+        Fixture fixture = fixture("spread-ui.db");
+        TaskService taskService = fixture.taskService();
+        GraphService graphService = fixture.graphService();
+        JdbcLayoutRepository layoutRepository = fixture.layoutRepository();
+        TaskTag tag = new TaskTag("Работа", "#7AA2F7");
+        Task source = taskService.createTask("Источник", "", tag, 5, null);
+        Task first = taskService.createTask("Первая", "", tag, 4, null);
+        Task second = taskService.createTask("Вторая", "", tag, 3, null);
+        taskService.addDependency(source.getId(), first.getId());
+        taskService.addDependency(source.getId(), second.getId());
+        layoutRepository.savePosition(source.getId(), 80, 80);
+        layoutRepository.savePosition(first.getId(), 80, 260);
+        layoutRepository.savePosition(second.getId(), 420, 260);
+
+        SwingUtilities.invokeAndWait(() -> {
+            OmarchyTheme.install();
+            GraphCanvas canvas = new GraphCanvas(
+                    taskService,
+                    graphService,
+                    layoutRepository,
+                    () -> {
+                    },
+                    id -> {
+                    },
+                    (parentId, x, y) -> {
+                    },
+                    id -> {
+                    },
+                    message -> {
+                    }
+            );
+            canvas.setSize(900, 600);
+            canvas.reloadData();
+            canvas.resetView();
+            paint(canvas);
+
+            List<Point2D.Double> firstStart = canvas.dependencyArrowStartsScreen(source.getId(), first.getId());
+            List<Point2D.Double> secondStart = canvas.dependencyArrowStartsScreen(source.getId(), second.getId());
+            assertEquals(1, firstStart.size());
+            assertEquals(1, secondStart.size());
+            assertTrue(Math.abs(firstStart.get(0).x - secondStart.get(0).x) > 2.0,
+                    "Исходящие стрелки должны начинаться в разных точках");
+        });
+    }
+
+    @Test
+    void arrowSegmentCanBeDraggedAndManualRoutePersists() throws Exception {
+        Fixture fixture = fixture("route-drag-ui.db");
+        TaskService taskService = fixture.taskService();
+        GraphService graphService = fixture.graphService();
+        JdbcLayoutRepository layoutRepository = fixture.layoutRepository();
+        TaskTag tag = new TaskTag("Работа", "#7AA2F7");
+        Task source = taskService.createTask("Источник", "", tag, 5, null);
+        Task target = taskService.createTask("Цель", "", tag, 4, null);
+        taskService.addDependency(source.getId(), target.getId());
+        layoutRepository.savePosition(source.getId(), 80, 80);
+        layoutRepository.savePosition(target.getId(), 420, 300);
+
+        AtomicReference<List<Point2D.Double>> beforeRef = new AtomicReference<>();
+        AtomicReference<List<Point2D.Double>> afterRef = new AtomicReference<>();
+
+        SwingUtilities.invokeAndWait(() -> {
+            OmarchyTheme.install();
+            GraphCanvas canvas = new GraphCanvas(
+                    taskService,
+                    graphService,
+                    layoutRepository,
+                    () -> {
+                    },
+                    id -> {
+                    },
+                    (parentId, x, y) -> {
+                    },
+                    id -> {
+                    },
+                    message -> {
+                    }
+            );
+            canvas.setSize(900, 700);
+            canvas.reloadData();
+            canvas.resetView();
+            paint(canvas);
+
+            List<Point2D.Double> before = canvas.dependencyArrowRouteScreen(source.getId(), target.getId());
+            beforeRef.set(before);
+            assertTrue(before.size() >= 2);
+            int segment = -1;
+            double bestLength = 0.0;
+            for (int i = 0; i < before.size() - 1; i++) {
+                double length = before.get(i).distance(before.get(i + 1));
+                if (length > bestLength) {
+                    bestLength = length;
+                    segment = i;
+                }
+            }
+            assertTrue(segment >= 0 && bestLength > 20.0);
+            Point2D.Double a = before.get(segment);
+            Point2D.Double b = before.get(segment + 1);
+            int x = (int) Math.round((a.x + b.x) / 2.0);
+            int y = (int) Math.round((a.y + b.y) / 2.0);
+            boolean horizontal = Math.abs(b.x - a.x) >= Math.abs(b.y - a.y);
+            int dragX = horizontal ? x : x + 36;
+            int dragY = horizontal ? y + 36 : y;
+            paint(canvas);
+            dispatch(canvas, MouseEvent.MOUSE_PRESSED, x, y, 1);
+            dispatch(canvas, MouseEvent.MOUSE_DRAGGED, dragX, dragY, 1);
+            paint(canvas);
+            dispatch(canvas, MouseEvent.MOUSE_RELEASED, dragX, dragY, 1);
+            paint(canvas);
+
+            canvas.reloadData();
+            paint(canvas);
+            List<Point2D.Double> after = canvas.dependencyArrowRouteScreen(source.getId(), target.getId());
+            afterRef.set(after);
+        });
+
+        assertFalse(layoutRepository.findAllArrowRoutes().isEmpty());
+        assertFalse(beforeRef.get().equals(afterRef.get()),
+                "После перетаскивания сегмента маршрут стрелки должен измениться");
     }
 
     @Test
@@ -880,6 +1015,7 @@ class UiComponentsSmokeTest {
         Task next = taskService.createTask("Следующая", "", tag, 2, null);
         taskService.addDependency(first.getId(), last.getId());
         taskService.addDependency(parent.getId(), next.getId());
+        taskService.addExit(last.getId());
 
         SwingUtilities.invokeAndWait(() -> {
             OmarchyTheme.install();
@@ -903,12 +1039,9 @@ class UiComponentsSmokeTest {
             canvas.resetView();
             paint(canvas);
 
-            // Пока ничего не выполнено, стрелка к следующей задаче красноватая,
-            // а нижняя стрелка завершения ещё не зелёная.
+            // Пока ничего не выполнено, стрелка к следующей задаче красноватая.
             assertEquals(GraphCanvas.pendingDependencyColor(),
                     canvas.dependencyArrowColor(parent.getId(), next.getId()));
-            assertEquals(List.of(GraphCanvas.pendingCompletionColor()),
-                    canvas.bottomArrowColors());
 
             taskService.changeStatus(first.getId(), TaskStatus.DONE);
             canvas.reloadData();
@@ -918,10 +1051,9 @@ class UiComponentsSmokeTest {
             paint(canvas);
             assertTrue(canvas.isExpanded(parent.getId()));
 
-            // Первая подзадача выполнена: её структурная стрелка и связь с последней
-            // зелёные, но родитель ещё не завершён и стрелка к следующей задаче красная.
-            assertEquals(OmarchyTheme.GREEN,
-                    canvas.structureArrowColor(first.getId()));
+            // Первая подзадача выполнена: связь с последней зелёная, но родитель
+            // ещё не завершён, стрелка к следующей задаче красная, а стрелка выхода
+            // из подгруппы (вниз) пока не зелёная.
             assertEquals(OmarchyTheme.GREEN,
                     canvas.dependencyArrowColor(first.getId(), last.getId()));
             assertEquals(GraphCanvas.pendingDependencyColor(),
@@ -929,8 +1061,8 @@ class UiComponentsSmokeTest {
             assertEquals(List.of(GraphCanvas.pendingCompletionColor()),
                     canvas.bottomArrowColors());
 
-            // Последняя подзадача завершает и родителя автоматически, только теперь
-            // стрелка к следующей задаче становится зелёной.
+            // Последняя подзадача делает зелёной стрелку выхода, и только тогда
+            // родитель автоматически завершается, а стрелка к следующей задаче зеленеет.
             taskService.changeStatus(last.getId(), TaskStatus.DONE);
             assertEquals(TaskStatus.DONE,
                     taskService.findById(parent.getId()).orElseThrow().getStatus());
@@ -940,13 +1072,8 @@ class UiComponentsSmokeTest {
             paint(canvas);
             assertEquals(OmarchyTheme.GREEN,
                     canvas.dependencyArrowColor(parent.getId(), next.getId()));
-            assertEquals(List.of(GraphCanvas.pendingCompletionColor()),
+            assertEquals(List.of(OmarchyTheme.GREEN),
                     canvas.bottomArrowColors());
-
-            taskService.changeStatus(next.getId(), TaskStatus.DONE);
-            canvas.reloadData();
-            paint(canvas);
-            assertEquals(List.of(OmarchyTheme.GREEN), canvas.bottomArrowColors());
         });
     }
 
@@ -1292,11 +1419,343 @@ class UiComponentsSmokeTest {
 
             properties.setTask(taskService.findById(parent.getId()).orElseThrow());
             JButton parentQuick = findComponents(properties, JButton.class).stream()
-                    .filter(button -> button.getText().contains("ЗАВЕРШИТСЯ ПОСЛЕ ПОДЗАДАЧ"))
+                    .filter(button -> button.getText().contains("ЗЕЛЁНОЙ СТРЕЛКИ ВЫХОДА"))
                     .findFirst()
                     .orElseThrow();
             assertFalse(parentQuick.isEnabled());
             assertTrue(statuses.stream().anyMatch(text -> text.contains("выполнена")));
+        });
+    }
+
+    @Test
+    void doubleClickCreatesTaskInDeepestOpenSubgroupWithoutAutoArrows() throws Exception {
+        Fixture fixture = fixture("creation-context-ui.db");
+        TaskService taskService = fixture.taskService();
+        GraphService graphService = fixture.graphService();
+        JdbcLayoutRepository layoutRepository = fixture.layoutRepository();
+        TaskTag tag = new TaskTag("Работа", "#7AA2F7");
+        Task parent = taskService.createTask("Родитель", "", tag, 5, null);
+        Task child = taskService.createTask("Открытая подгруппа", "", tag, 4, null, parent.getId());
+        Task grandchild = taskService.createTask("Глубокая задача", "", tag, 3, null, child.getId());
+
+        AtomicReference<Long> createdParent = new AtomicReference<>();
+        AtomicReference<Task> created = new AtomicReference<>();
+        SwingUtilities.invokeAndWait(() -> {
+            OmarchyTheme.install();
+            GraphCanvas canvas = new GraphCanvas(
+                    taskService,
+                    graphService,
+                    layoutRepository,
+                    () -> {
+                    },
+                    id -> {
+                    },
+                    (parentId, x, y) -> {
+                        createdParent.set(parentId);
+                        created.set(taskService.createTask(
+                                "Созданная двойным кликом", "", tag, 2, null, parentId, null));
+                    },
+                    id -> {
+                    },
+                    message -> {
+                    }
+            );
+            canvas.setSize(900, 620);
+            canvas.reloadData();
+            canvas.resetView();
+
+            canvas.setZoom(2.1);
+            canvas.focusTask(parent.getId());
+            canvas.snapAnimations();
+            paint(canvas);
+            assertTrue(canvas.isExpanded(parent.getId()));
+
+            canvas.setZoom(13.0);
+            canvas.focusTask(child.getId());
+            canvas.snapAnimations();
+            paint(canvas);
+            assertTrue(canvas.isExpanded(child.getId()));
+            assertEquals(child.getId(), canvas.creationParentId());
+
+            dispatch(canvas, MouseEvent.MOUSE_CLICKED, 12, canvas.getHeight() - 12, 2);
+
+            assertEquals(child.getId(), createdParent.get());
+            assertNotNull(created.get());
+            assertEquals(child.getId(), created.get().getParentId());
+            assertTrue(canvas.lastCompletionArrowStarts().isEmpty());
+            assertTrue(canvas.bottomArrowColors().isEmpty());
+        });
+        assertEquals(child.getId(),
+                taskService.findById(created.get().getId()).orElseThrow().getParentId());
+        assertNotNull(grandchild.getId());
+    }
+
+    @Test
+    void draggingSubtaskToBottomCreatesExitAndCompletesParentOnlyWhenGreen() throws Exception {
+        Fixture fixture = fixture("exit-drag-ui.db");
+        TaskService taskService = fixture.taskService();
+        GraphService graphService = fixture.graphService();
+        JdbcLayoutRepository layoutRepository = fixture.layoutRepository();
+        TaskTag tag = new TaskTag("Работа", "#7AA2F7");
+        Task parent = taskService.createTask("Родитель", "", tag, 5, null);
+        Task child = taskService.createTask("Последняя подзадача", "", tag, 4, null, parent.getId());
+
+        AtomicReference<GraphCanvas> canvasRef = new AtomicReference<>();
+        SwingUtilities.invokeAndWait(() -> {
+            OmarchyTheme.install();
+            GraphCanvas canvas = new GraphCanvas(
+                    taskService,
+                    graphService,
+                    layoutRepository,
+                    () -> {
+                    },
+                    id -> {
+                    },
+                    (parentId, x, y) -> {
+                    },
+                    id -> {
+                    },
+                    message -> {
+                    }
+            );
+            canvasRef.set(canvas);
+            canvas.setSize(900, 600);
+            canvas.reloadData();
+            canvas.resetView();
+            canvas.setZoom(2.1);
+            canvas.focusTask(parent.getId());
+            canvas.snapAnimations();
+            paint(canvas);
+            assertTrue(canvas.isExpanded(parent.getId()));
+
+            Rectangle2D childBounds = canvas.taskScreenBounds(child.getId());
+            assertNotNull(childBounds);
+            int fromX = (int) Math.round(childBounds.getCenterX());
+            int fromY = (int) Math.round(childBounds.getMaxY());
+            int toX = canvas.getWidth() - 12;
+            int toY = canvas.getHeight() - 10;
+            dispatch(canvas, MouseEvent.MOUSE_PRESSED, fromX, fromY, 1);
+            dispatch(canvas, MouseEvent.MOUSE_DRAGGED, toX, toY, 1);
+            paint(canvas);
+            dispatch(canvas, MouseEvent.MOUSE_RELEASED, toX, toY, 1);
+            paint(canvas);
+
+            assertTrue(taskService.findExitTaskIds().contains(child.getId()));
+            assertEquals(TaskStatus.TODO,
+                    taskService.findById(parent.getId()).orElseThrow().getStatus());
+
+            canvas.reloadData();
+            canvas.setZoom(2.1);
+            canvas.focusTask(parent.getId());
+            canvas.snapAnimations();
+            paint(canvas);
+            assertEquals(List.of(GraphCanvas.pendingCompletionColor()),
+                    canvas.bottomArrowColors());
+        });
+
+        taskService.changeStatus(child.getId(), TaskStatus.DONE);
+        assertEquals(TaskStatus.DONE,
+                taskService.findById(parent.getId()).orElseThrow().getStatus());
+
+        SwingUtilities.invokeAndWait(() -> {
+            GraphCanvas canvas = canvasRef.get();
+            canvas.reloadData();
+            canvas.setZoom(2.1);
+            canvas.focusTask(parent.getId());
+            canvas.snapAnimations();
+            paint(canvas);
+            assertEquals(List.of(OmarchyTheme.GREEN), canvas.bottomArrowColors());
+        });
+    }
+
+    @Test
+    void parentTitleDragCreatesEntryLineStartingFromUnderline() throws Exception {
+        Fixture fixture = fixture("entry-line-ui.db");
+        TaskService taskService = fixture.taskService();
+        GraphService graphService = fixture.graphService();
+        JdbcLayoutRepository layoutRepository = fixture.layoutRepository();
+        TaskTag tag = new TaskTag("Работа", "#7AA2F7");
+        Task parent = taskService.createTask("Родительская задача", "", tag, 5, null);
+        Task first = taskService.createTask("Первая подзадача", "", tag, 4, null, parent.getId());
+        Task second = taskService.createTask("Вторая подзадача", "", tag, 3, null, parent.getId());
+
+        AtomicReference<Point2D.Double> expectedStart = new AtomicReference<>();
+        SwingUtilities.invokeAndWait(() -> {
+            OmarchyTheme.install();
+            GraphCanvas canvas = new GraphCanvas(
+                    taskService,
+                    graphService,
+                    layoutRepository,
+                    () -> {
+                    },
+                    id -> {
+                    },
+                    (parentId, x, y) -> {
+                    },
+                    id -> {
+                    },
+                    message -> {
+                    }
+            );
+            canvas.setSize(900, 600);
+            canvas.reloadData();
+            canvas.resetView();
+            canvas.setZoom(2.1);
+            canvas.focusTask(parent.getId());
+            canvas.snapAnimations();
+            paint(canvas);
+            assertTrue(canvas.isExpanded(parent.getId()));
+
+            Rectangle2D parentBounds = canvas.taskScreenBounds(parent.getId());
+            Rectangle2D childBounds = canvas.taskScreenBounds(first.getId());
+            assertNotNull(parentBounds);
+            assertNotNull(childBounds);
+            int fromX = (int) Math.round(parentBounds.getCenterX() - 30.0 * canvas.getZoom());
+            int fromY = (int) Math.round(parentBounds.getMinY() + 12.0 * canvas.getZoom());
+            int toX = (int) Math.round(childBounds.getCenterX());
+            int toY = (int) Math.round(childBounds.getCenterY());
+            dispatch(canvas, MouseEvent.MOUSE_PRESSED, fromX, fromY, 1);
+            dispatch(canvas, MouseEvent.MOUSE_DRAGGED, toX, toY, 1);
+            paint(canvas);
+            dispatch(canvas, MouseEvent.MOUSE_RELEASED, toX, toY, 1);
+
+            canvas.reloadData();
+            canvas.setZoom(2.1);
+            canvas.focusTask(parent.getId());
+            canvas.snapAnimations();
+            paint(canvas);
+            Rectangle2D underlineOwner = canvas.taskScreenBounds(parent.getId());
+            assertNotNull(underlineOwner);
+            expectedStart.set(new Point2D.Double(
+                    underlineOwner.getCenterX(),
+                    underlineOwner.getMinY() + 23.0 * canvas.getZoom()));
+            List<Point2D.Double> starts = canvas.entryArrowStartsScreen(parent.getId(), first.getId());
+            assertEquals(1, starts.size());
+            assertEquals(expectedStart.get().x, starts.get(0).x, 1.0);
+            assertEquals(expectedStart.get().y, starts.get(0).y, 1.0);
+        });
+
+        assertTrue(taskService.findAllEntries().stream()
+                .anyMatch(entry -> entry.parentId() == parent.getId() && entry.taskId() == first.getId()));
+        assertTrue(taskService.findAllEntries().stream()
+                .noneMatch(entry -> entry.parentId() == parent.getId() && entry.taskId() == second.getId()));
+        assertTrue(taskService.findAllDependencies().isEmpty());
+        assertEquals(TaskStatus.TODO, taskService.findById(first.getId()).orElseThrow().getStatus());
+    }
+
+    @Test
+    void bottomGripZoneOfWholeCardStartsDependencyWithoutMovingTask() throws Exception {
+        Fixture fixture = fixture("bottom-zone-ui.db");
+        TaskService taskService = fixture.taskService();
+        GraphService graphService = fixture.graphService();
+        JdbcLayoutRepository layoutRepository = fixture.layoutRepository();
+        TaskTag tag = new TaskTag("Работа", "#7AA2F7");
+        Task source = taskService.createTask("Источник", "", tag, 5, null);
+        Task target = taskService.createTask("Цель", "", tag, 4, null);
+        layoutRepository.savePosition(source.getId(), 80, 80);
+        layoutRepository.savePosition(target.getId(), 420, 80);
+
+        AtomicReference<Rectangle2D> beforeRef = new AtomicReference<>();
+        AtomicReference<Rectangle2D> afterRef = new AtomicReference<>();
+        SwingUtilities.invokeAndWait(() -> {
+            OmarchyTheme.install();
+            GraphCanvas canvas = new GraphCanvas(
+                    taskService,
+                    graphService,
+                    layoutRepository,
+                    () -> {
+                    },
+                    id -> {
+                    },
+                    (parentId, x, y) -> {
+                    },
+                    id -> {
+                    },
+                    message -> {
+                    }
+            );
+            canvas.setSize(900, 600);
+            canvas.reloadData();
+            canvas.resetView();
+            paint(canvas);
+
+            Rectangle2D sourceBounds = canvas.taskScreenBounds(source.getId());
+            Rectangle2D targetBounds = canvas.taskScreenBounds(target.getId());
+            assertNotNull(sourceBounds);
+            assertNotNull(targetBounds);
+            beforeRef.set(sourceBounds);
+            int fromX = (int) Math.round(sourceBounds.getMinX() + 8.0 * canvas.getZoom());
+            int fromY = (int) Math.round(sourceBounds.getMaxY() - 4.0 * canvas.getZoom());
+            int toX = (int) Math.round(targetBounds.getCenterX());
+            int toY = (int) Math.round(targetBounds.getCenterY());
+            dispatch(canvas, MouseEvent.MOUSE_PRESSED, fromX, fromY, 1);
+            dispatch(canvas, MouseEvent.MOUSE_DRAGGED, toX, toY, 1);
+            dispatch(canvas, MouseEvent.MOUSE_RELEASED, toX, toY, 1);
+            paint(canvas);
+            afterRef.set(canvas.taskScreenBounds(source.getId()));
+        });
+
+        assertTrue(taskService.findAllDependencies().stream()
+                .anyMatch(dep -> dep.fromId() == source.getId() && dep.toId() == target.getId()));
+        assertTrue(layoutRepository.findAllManualPositions().isEmpty());
+        assertTrue(Math.abs(beforeRef.get().getCenterX() - afterRef.get().getCenterX()) < 0.5);
+        assertTrue(Math.abs(beforeRef.get().getCenterY() - afterRef.get().getCenterY()) < 0.5);
+    }
+
+    @Test
+    void propertiesPanelHasNoSaveButtonAndAutosavesEdits() throws Exception {
+        Fixture fixture = fixture("autosave-ui.db");
+        TaskService taskService = fixture.taskService();
+        TaskTag tag = new TaskTag("Дом", "#D49A63");
+        Task task = taskService.createTask("Исходное имя", "", tag, 4, null);
+        AtomicInteger changes = new AtomicInteger();
+        AtomicReference<TaskPropertiesPanel> panelRef = new AtomicReference<>();
+
+        SwingUtilities.invokeAndWait(() -> {
+            OmarchyTheme.install();
+            TaskPropertiesPanel properties = new TaskPropertiesPanel(
+                    taskService,
+                    changes::incrementAndGet,
+                    () -> {
+                    },
+                    message -> {
+                    },
+                    parentId -> {
+                    },
+                    taskId -> {
+                    },
+                    () -> {
+                    }
+            );
+            panelRef.set(properties);
+            properties.setVisible(true);
+            properties.setSize(336, 900);
+            properties.setTask(taskService.findById(task.getId()).orElseThrow());
+            paint(properties);
+
+            assertTrue(findComponents(properties, JButton.class).stream()
+                    .noneMatch(button -> button.getText() != null
+                            && button.getText().contains("СОХРАНИТЬ")));
+            JTextField nameField = findComponents(properties, JTextField.class).stream()
+                    .filter(field -> "Исходное имя".equals(field.getText()))
+                    .findFirst()
+                    .orElseThrow();
+            nameField.setText("Новое имя");
+            assertEquals(0, changes.get());
+        });
+
+        Thread.sleep(800);
+        SwingUtilities.invokeAndWait(() -> {
+            assertEquals("Новое имя",
+                    taskService.findById(task.getId()).orElseThrow().getName());
+            TaskPropertiesPanel properties = panelRef.get();
+            JComboBox<?> statusCombo = findComponents(properties, JComboBox.class).stream()
+                    .findFirst()
+                    .orElseThrow();
+            statusCombo.setSelectedItem(TaskStatus.IN_PROGRESS);
+            assertEquals(TaskStatus.IN_PROGRESS,
+                    taskService.findById(task.getId()).orElseThrow().getStatus());
+            assertTrue(changes.get() >= 1);
         });
     }
 

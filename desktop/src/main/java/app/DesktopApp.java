@@ -4,6 +4,10 @@ import app.db.DatabaseConfig;
 import app.db.DatabaseMigrator;
 import app.db.JdbcTransaction;
 import app.repository.DependencyRepository;
+import app.repository.EntryRepository;
+import app.repository.ExitRepository;
+import app.repository.JdbcExitRepository;
+import app.repository.JdbcEntryRepository;
 import app.repository.JdbcDependencyRepository;
 import app.repository.JdbcLayoutRepository;
 import app.repository.JdbcTaskRepository;
@@ -44,6 +48,8 @@ public final class DesktopApp {
                 DependencyRepository dependencyRepository = new JdbcDependencyRepository(dataSource);
                 LayoutRepository layoutRepository = new JdbcLayoutRepository(dataSource);
                 TreeRepository treeRepository = new JdbcTreeRepository(dataSource);
+                ExitRepository exitRepository = new JdbcExitRepository(dataSource);
+                EntryRepository entryRepository = new JdbcEntryRepository(dataSource);
                 TransactionRunner transactionRunner = new JdbcTransaction(dataSource);
 
                 TaskService taskService = new TaskService(
@@ -51,6 +57,8 @@ public final class DesktopApp {
                         dependencyRepository,
                         layoutRepository,
                         treeRepository,
+                        exitRepository,
+                        entryRepository,
                         transactionRunner
                 );
                 GraphService graphService = new GraphService(taskRepository, dependencyRepository);

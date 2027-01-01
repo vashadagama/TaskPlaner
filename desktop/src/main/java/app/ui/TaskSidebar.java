@@ -106,17 +106,17 @@ public class TaskSidebar extends JPanel {
         this.onTaskSelected = onTaskSelected;
 
         setLayout(new BorderLayout());
-        setPreferredSize(new Dimension(250, 0));
+        setPreferredSize(new Dimension(236, 0));
         setBackground(OmarchyTheme.SURFACE);
         setBorder(javax.swing.BorderFactory.createCompoundBorder(
                 javax.swing.BorderFactory.createMatteBorder(0, 0, 0, 1, OmarchyTheme.BORDER),
-                new EmptyBorder(12, 12, 10, 12)
+                new EmptyBorder(12, 11, 10, 11)
         ));
 
         searchField = OmarchyTheme.textField(18);
         searchField.setToolTipText("Поиск задачи по названию");
         searchField.setAlignmentX(Component.LEFT_ALIGNMENT);
-        searchField.setMaximumSize(new Dimension(Integer.MAX_VALUE, 32));
+        searchField.setMaximumSize(new Dimension(Integer.MAX_VALUE, 30));
 
         statusCombo = new JComboBox<>();
         DefaultComboBoxModel<String> statusModel = new DefaultComboBoxModel<>();
@@ -153,34 +153,34 @@ public class TaskSidebar extends JPanel {
         heading.setOpaque(false);
         heading.setAlignmentX(Component.LEFT_ALIGNMENT);
         heading.setMaximumSize(new Dimension(Integer.MAX_VALUE, 20));
-        JLabel title = new JLabel("ОЧЕРЕДЬ");
+        JLabel title = new JLabel("ЗАДАЧИ");
         title.setFont(OmarchyTheme.mono(Font.BOLD, 12));
         title.setForeground(OmarchyTheme.ACCENT);
         heading.add(title, BorderLayout.WEST);
         heading.add(summaryLabel, BorderLayout.EAST);
         top.add(heading);
-        top.add(Box.createVerticalStrut(8));
+        top.add(Box.createVerticalStrut(7));
 
         if (taskService.supportsTrees() && treeActions != null) {
             buildTreeSection(top, treeActions);
-            top.add(Box.createVerticalStrut(8));
+            top.add(Box.createVerticalStrut(7));
         }
 
         addFilterLabel(top, "ПОИСК");
         top.add(searchField);
-        top.add(Box.createVerticalStrut(6));
+        top.add(Box.createVerticalStrut(4));
 
         addFilterLabel(top, "СТАТУС");
         top.add(statusCombo);
-        top.add(Box.createVerticalStrut(6));
+        top.add(Box.createVerticalStrut(4));
 
         addFilterLabel(top, "ТЕГ");
         top.add(tagCombo);
-        top.add(Box.createVerticalStrut(6));
+        top.add(Box.createVerticalStrut(4));
 
         addFilterLabel(top, "СРОК");
         top.add(dueCombo);
-        top.add(Box.createVerticalStrut(10));
+        top.add(Box.createVerticalStrut(8));
 
         listPanel = new JPanel();
         listPanel.setOpaque(false);
@@ -258,11 +258,11 @@ public class TaskSidebar extends JPanel {
         buttons.setAlignmentX(Component.LEFT_ALIGNMENT);
         buttons.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
 
-        JButton addButton = OmarchyTheme.compactButton("+ ДЕРЕВО", OmarchyTheme.ButtonKind.SECONDARY);
+        JButton addButton = OmarchyTheme.compactButton("+", OmarchyTheme.ButtonKind.SECONDARY);
         addButton.setToolTipText("Создать дополнительное дерево задач");
         addButton.addActionListener(e -> actions.createTree());
 
-        deleteTreeButton = OmarchyTheme.compactButton("УДАЛИТЬ", OmarchyTheme.ButtonKind.SECONDARY);
+        deleteTreeButton = OmarchyTheme.compactButton("×", OmarchyTheme.ButtonKind.SECONDARY);
         deleteTreeButton.setToolTipText("Удалить выбранное дерево вместе с его задачами");
         deleteTreeButton.addActionListener(e -> {
             if (selectedTreeId != null) {
@@ -270,7 +270,7 @@ public class TaskSidebar extends JPanel {
             }
         });
 
-        mergeTreeButton = OmarchyTheme.compactButton("→ НАЧАЛО", OmarchyTheme.ButtonKind.SECONDARY);
+        mergeTreeButton = OmarchyTheme.compactButton("→", OmarchyTheme.ButtonKind.SECONDARY);
         mergeTreeButton.setToolTipText("Слить выбранное дерево с основным деревом «НАЧАЛО»");
         mergeTreeButton.addActionListener(e -> {
             if (selectedTreeId != null) {
@@ -445,7 +445,7 @@ public class TaskSidebar extends JPanel {
             QueueCard card = new QueueCard(task, blocked);
             card.setAlignmentX(Component.LEFT_ALIGNMENT);
             listPanel.add(card);
-            listPanel.add(Box.createVerticalStrut(6));
+            listPanel.add(Box.createVerticalStrut(5));
         }
     }
 
@@ -460,8 +460,8 @@ public class TaskSidebar extends JPanel {
             this.blocked = blocked;
             setOpaque(false);
             setLayout(null);
-            setPreferredSize(new Dimension(250, 54));
-            setMaximumSize(new Dimension(Integer.MAX_VALUE, 54));
+            setPreferredSize(new Dimension(236, 50));
+            setMaximumSize(new Dimension(Integer.MAX_VALUE, 50));
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             setToolTipText("<html><b>" + escapeHtml(task.getName()) + "</b><br>"
                     + task.getStatus() + " · P" + task.getPriority()
@@ -498,7 +498,7 @@ public class TaskSidebar extends JPanel {
             g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
             int width = getWidth();
             int height = getHeight();
-            RoundRectangle2D.Double shape = new RoundRectangle2D.Double(0, 0, width - 1, height - 1, 10, 10);
+            RoundRectangle2D.Double shape = new RoundRectangle2D.Double(0, 0, width - 1, height - 1, 8, 8);
             g2.setColor(hover ? OmarchyTheme.SURFACE_3 : OmarchyTheme.SURFACE_2);
             g2.fill(shape);
             g2.setColor(hover ? OmarchyTheme.ACCENT : OmarchyTheme.BORDER);
@@ -516,19 +516,19 @@ public class TaskSidebar extends JPanel {
             g2.setFont(OmarchyTheme.sans(Font.BOLD, 11));
             FontMetrics titleMetrics = g2.getFontMetrics();
             g2.setColor(OmarchyTheme.TEXT);
-            g2.drawString(OmarchyTheme.ellipsize(title, titleMetrics, maxWidth), textX, 21);
+            g2.drawString(OmarchyTheme.ellipsize(title, titleMetrics, maxWidth), textX, 19);
 
             g2.setFont(OmarchyTheme.mono(Font.BOLD, 9));
             String priority = "P" + task.getPriority();
             int priorityWidth = g2.getFontMetrics().stringWidth(priority);
             g2.setColor(OmarchyTheme.TEXT_FAINT);
-            g2.drawString(priority, width - 12 - priorityWidth, 39);
+            g2.drawString(priority, width - 12 - priorityWidth, 36);
 
             Color tagColor = task.getTag() == null
                     ? OmarchyTheme.TEXT_FAINT
                     : OmarchyTheme.parseHex(task.getTag().getColorHex(), OmarchyTheme.ACCENT);
             g2.setColor(tagColor);
-            g2.fillOval(textX, 31, 6, 6);
+            g2.fillOval(textX, 28, 6, 6);
 
             if (task.getTargetTime() != null) {
                 boolean overdue = task.getTargetTime().isBefore(LocalDateTime.now())
@@ -539,7 +539,7 @@ public class TaskSidebar extends JPanel {
                 int dueMax = Math.max(20, width - 22 - textX - priorityWidth - 14);
                 String due = OmarchyTheme.ellipsize(task.getTargetTime().format(SHORT_DATE),
                         g2.getFontMetrics(), dueMax);
-                g2.drawString(due, textX + 11, 39);
+                g2.drawString(due, textX + 11, 36);
             }
 
             g2.dispose();

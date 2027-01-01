@@ -2,6 +2,7 @@ package app.repository;
 
 import app.db.DatabaseMigrator;
 import app.db.JdbcTransaction;
+import app.model.ArrowRoutePoint;
 import app.model.Task;
 import app.model.DependencyKind;
 import app.model.TaskDependency;
@@ -260,6 +261,39 @@ class RepositoryIntegrationTest {
         assertThrows(ValidationException.class, () -> service.addDependency(b.getId(), a.getId()));
         assertEquals(List.of(b.getId()), dependencies.findSuccessors(a.getId()));
         assertEquals(1, dependencies.findAll().size());
+    }
+
+    @Test
+    void manualArrowRoutesRoundTripReplaceAndCleanup() {
+        taskRepository.save(task(1001L, "A"));
+        taskRepository.save(task(1002L, "B"));
+        taskRepository.save(task(1003L, "C"));
+        String kind = ArrowRouteRepository.KIND_DEPENDENCY;
+        layoutRepository.replaceArrowRoute(kind, 1001L, 1001L, 1002L,
+                List.of(new ArrowRoutePoint(30.0, 40.0), new ArrowRoutePoint(30.0, 120.0)));
+        layoutRepository.replaceArrowRoute(kind, 1001L, 1001L, 1003L,
+                List.of(new ArrowRoutePoint(-25.0, 50.0)));
+        assertEquals(3, layoutRepository.findAllArrowRoutes().size());
+
+        layoutRepository.replaceArrowRoute(kind, 1001L, 1001L, 1002L,
+                List.of(new ArrowRoutePoint(45.0, 90.0)));
+        List<app.model.ArrowRoute> all = layoutRepository.findAllArrowRoutes();
+        assertEquals(2, all.size());
+        assertTrue(all.stream().anyMatch(route -> route.fromTaskId() == 1001L
+                && route.toTaskId() == 1002L && route.dx() == 45.0 && route.dy() == 90.0));
+
+        layoutRepository.deleteArrowRoutesForLink(kind, 1001L, 1002L);
+        assertEquals(1, layoutRepository.findAllArrowRoutes().size());
+        assertTrue(layoutRepository.findAllArrowRoutes().stream()
+                .allMatch(route -> route.toTaskId() == 1003L));
+
+        layoutRepository.deleteArrowRoutesForTask(1003L);
+        assertTrue(layoutRepository.findAllArrowRoutes().isEmpty());
+
+        layoutRepository.replaceArrowRoute(ArrowRouteRepository.KIND_ENTRY, 1001L, 1001L, 1002L,
+                List.of(new ArrowRoutePoint(10.0, 20.0)));
+        layoutRepository.clearArrowRoutes();
+        assertTrue(layoutRepository.findAllArrowRoutes().isEmpty());
     }
 
     @Test

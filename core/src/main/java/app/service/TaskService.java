@@ -5,10 +5,14 @@ import app.instruments.TaskIdGenerator;
 import app.model.DependencyKind;
 import app.model.Task;
 import app.model.TaskDependency;
+import app.model.TaskEntry;
 import app.model.TaskStatus;
 import app.model.TaskTag;
 import app.model.TaskTree;
+import app.repository.ArrowRouteRepository;
 import app.repository.DependencyRepository;
+import app.repository.EntryRepository;
+import app.repository.ExitRepository;
 import app.repository.LayoutRepository;
 import app.repository.TaskRepository;
 import app.repository.TransactionRunner;
@@ -41,6 +45,8 @@ public class TaskService {
     private final DependencyRepository dependencyRepository;
     private final LayoutRepository layoutRepository;
     private final TreeRepository treeRepository;
+    private final ExitRepository exitRepository;
+    private final EntryRepository entryRepository;
     private final TransactionRunner transactionRunner;
     private final GraphService graphService;
 
@@ -50,7 +56,7 @@ public class TaskService {
             LayoutRepository layoutRepository,
             TransactionRunner transactionRunner
     ) {
-        this(taskRepository, dependencyRepository, layoutRepository, null, transactionRunner);
+        this(taskRepository, dependencyRepository, layoutRepository, null, null, null, transactionRunner);
     }
 
     public TaskService(
@@ -60,10 +66,36 @@ public class TaskService {
             TreeRepository treeRepository,
             TransactionRunner transactionRunner
     ) {
+        this(taskRepository, dependencyRepository, layoutRepository, treeRepository, null, null, transactionRunner);
+    }
+
+    public TaskService(
+            TaskRepository taskRepository,
+            DependencyRepository dependencyRepository,
+            LayoutRepository layoutRepository,
+            TreeRepository treeRepository,
+            ExitRepository exitRepository,
+            TransactionRunner transactionRunner
+    ) {
+        this(taskRepository, dependencyRepository, layoutRepository, treeRepository,
+                exitRepository, null, transactionRunner);
+    }
+
+    public TaskService(
+            TaskRepository taskRepository,
+            DependencyRepository dependencyRepository,
+            LayoutRepository layoutRepository,
+            TreeRepository treeRepository,
+            ExitRepository exitRepository,
+            EntryRepository entryRepository,
+            TransactionRunner transactionRunner
+    ) {
         this.taskRepository = Objects.requireNonNull(taskRepository, "taskRepository");
         this.dependencyRepository = dependencyRepository;
         this.layoutRepository = layoutRepository;
         this.treeRepository = treeRepository;
+        this.exitRepository = exitRepository;
+        this.entryRepository = entryRepository;
         this.transactionRunner = Objects.requireNonNull(transactionRunner, "transactionRunner");
         this.graphService = dependencyRepository != null
                 ? new GraphService(taskRepository, dependencyRepository)
@@ -384,10 +416,11 @@ public class TaskService {
             }
             if (newStatus == TaskStatus.DONE) {
                 List<Long> incompleteChildren = graphService.findIncompleteChildren(id);
-                if (!incompleteChildren.isEmpty()) {
+                if (!incompleteChildren.isEmpty() && !hasGreenExit(id)) {
                     throw new ValidationException(
                             "Нельзя выполнить задачу " + id
-                                    + ": сначала выполните подзадачи " + incompleteChildren
+                                    + ": завершите подзадачи " + incompleteChildren
+                                    + " до зелёной стрелки выхода из подгруппы"
                     );
                 }
             }
@@ -422,50 +455,51 @@ public class TaskService {
     }
 
     /**
-     * Синхронизирует статусы родителей после изменения статуса подзадачи:
-     * когда все подзадачи выполнены, родитель автоматически становится DONE;
-     * при откате выполненной подзадачи родитель снова открывается.
+     * Синхронизирует статусы родителей после изменения статуса подзадачи.
+     * Родитель автоматически становится DONE только когда зелёной становится
+     * хотя бы одна явная стрелка выхода из его подгруппы (задача-источник выхода
+     * эффективно выполнена). Без стрелки выхода родитель не завершается сам.
      */
     private void syncAncestorsAfterStatusChange(long id, TaskStatus oldStatus, TaskStatus newStatus) {
         if (newStatus == TaskStatus.DONE && oldStatus != TaskStatus.DONE) {
-            propagateDoneToAncestors(id);
+            propagateDoneViaExits(id);
         } else if (oldStatus == TaskStatus.DONE && newStatus != TaskStatus.DONE) {
-            reopenDoneAncestors(id);
+            reopenDoneViaExits(id);
         }
     }
 
-    private void propagateDoneToAncestors(long id) {
+    private void propagateDoneViaExits(long id) {
         Map<Long, Task> byId = loadTasksById();
         Task current = byId.get(id);
         Set<Long> visited = new HashSet<>();
         while (current != null && current.getParentId() != null && visited.add(current.getId())) {
             Task parent = byId.get(current.getParentId());
-            if (parent == null || parent.getStatus() == TaskStatus.DONE
-                    || parent.getStatus() == TaskStatus.CANCELLED) {
+            if (parent == null) {
                 break;
             }
-            long parentId = parent.getId();
-            boolean allChildrenDone = byId.values().stream()
-                    .filter(task -> Objects.equals(task.getParentId(), parentId))
-                    .allMatch(child -> graphService.isEffectivelyDone(child.getId()));
-            if (!allChildrenDone) {
+            if (!hasGreenExit(parent.getId(), byId)) {
                 break;
             }
-            parent.setStatus(TaskStatus.DONE);
-            parent.setUpdatedAt(LocalDateTime.now());
-            taskRepository.save(parent);
-            log.info("Задача {} автоматически выполнена: все подзадачи выполнены", parentId);
+            if (parent.getStatus() != TaskStatus.DONE && parent.getStatus() != TaskStatus.CANCELLED) {
+                parent.setStatus(TaskStatus.DONE);
+                parent.setUpdatedAt(LocalDateTime.now());
+                taskRepository.save(parent);
+                log.info("Задача {} автоматически выполнена: стрелка выхода из подгруппы зелёная", parent.getId());
+            }
             current = parent;
         }
     }
 
-    private void reopenDoneAncestors(long id) {
+    private void reopenDoneViaExits(long id) {
         Map<Long, Task> byId = loadTasksById();
         Task current = byId.get(id);
         Set<Long> visited = new HashSet<>();
         while (current != null && current.getParentId() != null && visited.add(current.getId())) {
             Task parent = byId.get(current.getParentId());
             if (parent == null || parent.getStatus() != TaskStatus.DONE) {
+                break;
+            }
+            if (hasGreenExit(parent.getId(), byId)) {
                 break;
             }
             long parentId = parent.getId();
@@ -476,9 +510,151 @@ public class TaskService {
             parent.setStatus(hasActiveChild ? TaskStatus.IN_PROGRESS : TaskStatus.TODO);
             parent.setUpdatedAt(LocalDateTime.now());
             taskRepository.save(parent);
-            log.info("Задача {} возвращена в работу: подзадача {} больше не выполнена", parentId, id);
+            log.info("Задача {} возвращена в работу: стрелка выхода из подгруппы больше не зелёная", parentId);
             current = parent;
         }
+    }
+
+    /** Есть ли у родителя зелёная стрелка выхода (источник выхода эффективно выполнен). */
+    private boolean hasGreenExit(long parentId) {
+        return hasGreenExit(parentId, loadTasksById());
+    }
+
+    private boolean hasGreenExit(long parentId, Map<Long, Task> byId) {
+        if (exitRepository == null || graphService == null) {
+            return false;
+        }
+        for (Long exitTaskId : exitRepository.findAllTaskIds()) {
+            Task source = byId.get(exitTaskId);
+            if (source != null
+                    && Objects.equals(source.getParentId(), parentId)
+                    && graphService.isEffectivelyDone(exitTaskId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean supportsExits() {
+        return exitRepository != null;
+    }
+
+    public List<Long> findExitTaskIds() {
+        return exitRepository == null ? List.of() : List.copyOf(exitRepository.findAllTaskIds());
+    }
+
+    public boolean isExitGreen(long taskId) {
+        return exitRepository != null
+                && exitRepository.exists(taskId)
+                && graphService != null
+                && graphService.isEffectivelyDone(taskId);
+    }
+
+    /** Создаёт явную стрелку выхода из подгруппы от указанной задачи к низу экрана. */
+    public void addExit(long taskId) {
+        if (exitRepository == null) {
+            throw new IllegalStateException("ExitRepository не настроен для TaskService");
+        }
+        Task task = taskRepository.findById(taskId)
+                .orElseThrow(() -> new ValidationException("Задача не найдена: " + taskId));
+        if (task.getParentId() == null) {
+            throw new ValidationException("Стрелка выхода доступна только для подзадачи");
+        }
+        exitRepository.add(taskId);
+        log.info("Добавлена стрелка выхода из подгруппы от задачи {}", taskId);
+        if (task.getStatus() == TaskStatus.DONE && graphService != null) {
+            propagateDoneViaExits(taskId);
+        }
+    }
+
+    public void removeExit(long taskId) {
+        if (exitRepository == null) {
+            throw new IllegalStateException("ExitRepository не настроен для TaskService");
+        }
+        exitRepository.remove(taskId);
+        log.info("Удалена стрелка выхода из подгруппы от задачи {}", taskId);
+        if (graphService != null) {
+            reopenDoneViaExits(taskId);
+        }
+    }
+
+    public boolean supportsEntries() {
+        return entryRepository != null;
+    }
+
+    public List<TaskEntry> findAllEntries() {
+        return entryRepository == null ? List.of() : List.copyOf(entryRepository.findAll());
+    }
+
+    public boolean hasEntry(long parentId, long taskId) {
+        return entryRepository != null && entryRepository.exists(parentId, taskId);
+    }
+
+    /**
+     * Добавляет визуальную входную линию от заголовка родителя к его прямой подзадаче.
+     * Линия не участвует в блокировках и автоматическом завершении.
+     */
+    public void addEntry(long parentId, long taskId) {
+        if (entryRepository == null) {
+            throw new IllegalStateException("EntryRepository не настроен для TaskService");
+        }
+        if (parentId == taskId) {
+            throw new ValidationException("Задача не может входить сама в себя");
+        }
+        Task parent = taskRepository.findById(parentId)
+                .orElseThrow(() -> new ValidationException("Задача не найдена: " + parentId));
+        Task task = taskRepository.findById(taskId)
+                .orElseThrow(() -> new ValidationException("Задача не найдена: " + taskId));
+        if (!Objects.equals(task.getParentId(), parent.getId())) {
+            throw new ValidationException("Входная линия строится только к прямой подзадаче");
+        }
+        if (entryRepository.exists(parentId, taskId)) {
+            throw new ValidationException("Такая входная линия уже существует");
+        }
+        entryRepository.add(parentId, taskId);
+        log.info("Добавлена входная линия {} -> {}", parentId, taskId);
+    }
+
+    /** Переводит входную линию родителя с одной подзадачи на другую. */
+    public void changeEntryTarget(long parentId, long oldTaskId, long newTaskId) {
+        if (entryRepository == null) {
+            throw new IllegalStateException("EntryRepository не настроен для TaskService");
+        }
+        if (oldTaskId == newTaskId) {
+            return;
+        }
+        Runnable action = () -> {
+            Task parent = taskRepository.findById(parentId)
+                    .orElseThrow(() -> new ValidationException("Задача не найдена: " + parentId));
+            Task target = taskRepository.findById(newTaskId)
+                    .orElseThrow(() -> new ValidationException("Задача не найдена: " + newTaskId));
+            if (!Objects.equals(target.getParentId(), parent.getId())) {
+                throw new ValidationException("Входная линия строится только к прямой подзадаче");
+            }
+            if (!entryRepository.exists(parentId, oldTaskId)) {
+                throw new ValidationException("Входная линия не найдена: " + parentId + " -> " + oldTaskId);
+            }
+            if (entryRepository.exists(parentId, newTaskId)) {
+                throw new ValidationException("Такая входная линия уже существует");
+            }
+            entryRepository.add(parentId, newTaskId);
+            entryRepository.remove(parentId, oldTaskId);
+        };
+        transactionRunner.execute(action);
+        deleteManualRoute(ArrowRouteRepository.KIND_ENTRY, parentId, oldTaskId);
+        log.info("Цель входной линии {} изменена: {} -> {}", parentId, oldTaskId, newTaskId);
+    }
+
+    public void removeEntry(long parentId, long taskId) {
+        if (entryRepository == null) {
+            throw new IllegalStateException("EntryRepository не настроен для TaskService");
+        }
+        if (!entryRepository.exists(parentId, taskId)) {
+            throw new ValidationException("Входная линия не найдена: " + parentId + " -> " + taskId);
+        }
+        entryRepository.remove(parentId, taskId);
+        deleteManualRoute(ArrowRouteRepository.KIND_ENTRY, parentId, taskId);
+        log.info("Удалена входная линия {} -> {}", parentId, taskId);
     }
 
     public void deleteTask(long id) {
@@ -492,6 +668,13 @@ public class TaskService {
                 }
                 if (layoutRepository != null) {
                     layoutRepository.deletePosition(subtreeId);
+                }
+                deleteArrowRoutesForTask(subtreeId);
+                if (exitRepository != null) {
+                    exitRepository.removeAllForTask(subtreeId);
+                }
+                if (entryRepository != null) {
+                    entryRepository.removeAllForTask(subtreeId);
                 }
             }
             // Сначала удаляем самых глубоких потомков, затем родителя.
@@ -654,6 +837,13 @@ public class TaskService {
                 }
                 if (layoutRepository != null) {
                     layoutRepository.deletePosition(task.getId());
+                }
+                deleteArrowRoutesForTask(task.getId());
+                if (exitRepository != null) {
+                    exitRepository.removeAllForTask(task.getId());
+                }
+                if (entryRepository != null) {
+                    entryRepository.removeAllForTask(task.getId());
                 }
             }
             List<Task> ordered = new ArrayList<>(inTree);
@@ -820,6 +1010,7 @@ public class TaskService {
         };
 
         transactionRunner.execute(action);
+        deleteManualRoute(ArrowRouteRepository.KIND_DEPENDENCY, fromId, oldToId);
         log.info("Цель зависимости {} изменена: {} -> {}", fromId, oldToId, newToId);
     }
 
@@ -863,12 +1054,25 @@ public class TaskService {
             throw new ValidationException("Зависимость не найдена: " + fromId + " -> " + toId);
         }
         dependencyRepository.remove(fromId, toId);
+        deleteManualRoute(ArrowRouteRepository.KIND_DEPENDENCY, fromId, toId);
         log.info("Удалена зависимость {} -> {}", fromId, toId);
     }
 
     public List<TaskDependency> findAllDependencies() {
         requireDependencyRepository();
         return dependencyRepository.findAll();
+    }
+
+    private void deleteArrowRoutesForTask(long taskId) {
+        if (layoutRepository instanceof ArrowRouteRepository arrowRoutes) {
+            arrowRoutes.deleteArrowRoutesForTask(taskId);
+        }
+    }
+
+    private void deleteManualRoute(String kind, long fromId, long toId) {
+        if (layoutRepository instanceof ArrowRouteRepository arrowRoutes) {
+            arrowRoutes.deleteArrowRoutesForLink(kind, fromId, toId);
+        }
     }
 
     private void requireDependencyRepository() {

@@ -33,11 +33,11 @@ class DatabaseMigratorTest {
              Statement statement = connection.createStatement()) {
             try (ResultSet rs = statement.executeQuery("SELECT COUNT(*) FROM schema_version")) {
                 rs.next();
-                assertEquals(5, rs.getInt(1));
+                assertEquals(8, rs.getInt(1));
             }
             try (ResultSet rs = statement.executeQuery("SELECT MAX(version) FROM schema_version")) {
                 rs.next();
-                assertEquals(5, rs.getInt(1));
+                assertEquals(8, rs.getInt(1));
             }
             boolean hasDependencyKind = false;
             try (ResultSet rs = statement.executeQuery("PRAGMA table_info(task_dependencies)")) {
@@ -55,6 +55,30 @@ class DatabaseMigratorTest {
                 hasManualPositions = rs.getInt(1) == 1;
             }
             assertTrue(hasManualPositions);
+
+            boolean hasTaskExits = false;
+            try (ResultSet rs = statement.executeQuery(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'task_exits'")) {
+                rs.next();
+                hasTaskExits = rs.getInt(1) == 1;
+            }
+            assertTrue(hasTaskExits);
+
+            boolean hasTaskEntries = false;
+            try (ResultSet rs = statement.executeQuery(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'task_entries'")) {
+                rs.next();
+                hasTaskEntries = rs.getInt(1) == 1;
+            }
+            assertTrue(hasTaskEntries);
+
+            boolean hasArrowRoutes = false;
+            try (ResultSet rs = statement.executeQuery(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'task_arrow_routes'")) {
+                rs.next();
+                hasArrowRoutes = rs.getInt(1) == 1;
+            }
+            assertTrue(hasArrowRoutes);
 
             boolean hasParentId = false;
             boolean hasTreeId = false;
@@ -122,7 +146,7 @@ class DatabaseMigratorTest {
              Statement statement = connection.createStatement()) {
             try (ResultSet rs = statement.executeQuery("SELECT MAX(version) FROM schema_version")) {
                 rs.next();
-                assertEquals(5, rs.getInt(1));
+                assertEquals(8, rs.getInt(1));
             }
             long mainId;
             try (ResultSet rs = statement.executeQuery("SELECT id FROM task_trees WHERE is_main = 1")) {
